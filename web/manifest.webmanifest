@@ -1,0 +1,18 @@
+{
+  "name": "素账 · ClearLedger",
+  "short_name": "素账",
+  "description": "离线优先、本地加密的个人记账、预算与净资产看板",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f6f2ea",
+  "theme_color": "#244b5a",
+  "icons": [
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

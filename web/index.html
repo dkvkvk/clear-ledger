@@ -1,0 +1,437 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light" data-palette="paper">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#244b5a" />
+  <meta name="description" content="素账 · ClearLedger — 离线优先、本地加密的个人记账、预算与净资产看板" />
+  <title>素账 · ClearLedger</title>
+  <link rel="icon" type="image/svg+xml" href="icon.svg" />
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="ambient-glow" aria-hidden="true"></div>
+
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <img src="icon.svg" alt="" width="34" height="34" />
+        <div>
+          <strong>素账</strong>
+          <span class="subtitle">ClearLedger</span>
+        </div>
+      </div>
+
+      <nav class="view-tabs" role="tablist" aria-label="主导航">
+        <button class="view-tab" role="tab" id="tab-overview" aria-selected="true" aria-controls="view-overview" data-view="overview">总览与记账</button>
+        <button class="view-tab" role="tab" id="tab-analytics" aria-selected="false" aria-controls="view-analytics" data-view="analytics">图表与订阅</button>
+        <button class="view-tab" role="tab" id="tab-import" aria-selected="false" aria-controls="view-import" data-view="import">导入与备份</button>
+      </nav>
+
+      <div class="topbar-actions">
+        <div class="month-nav" aria-label="切换月份">
+          <button type="button" id="btn-prev-month" title="上个月" aria-label="上个月">‹</button>
+          <span class="month-label" id="active-month-label">2026-12</span>
+          <button type="button" id="btn-next-month" title="下个月" aria-label="下个月">›</button>
+        </div>
+        <button type="button" class="icon-btn" id="btn-open-palette" title="命令与闪电记账 (Ctrl+K)">⌘K</button>
+        <button type="button" class="icon-btn" id="btn-open-shortcuts" title="快捷键 (?)">?</button>
+      </div>
+    </header>
+
+    <!-- TAB 1: Overview & Ledger -->
+    <main id="view-overview" class="view-stack" role="tabpanel" aria-labelledby="tab-overview">
+      <section class="kpi-grid" aria-label="核心财务指标">
+        <article class="kpi-card">
+          <div class="kpi-label"><span>本月支出</span><span class="pill" id="kpi-expense-count">0 笔</span></div>
+          <div class="kpi-value expense" id="kpi-expense">¥0</div>
+          <div class="kpi-sub" id="kpi-expense-sub">日均 ¥0</div>
+        </article>
+        <article class="kpi-card">
+          <div class="kpi-label"><span>本月收入</span><span class="pill ok" id="kpi-income-count">0 笔</span></div>
+          <div class="kpi-value income" id="kpi-income">¥0</div>
+          <div class="kpi-sub" id="kpi-income-sub">含工资与副业</div>
+        </article>
+        <article class="kpi-card">
+          <div class="kpi-label"><span>月度结余</span><span class="pill" id="kpi-rate-pill">0%</span></div>
+          <div class="kpi-value" id="kpi-balance">¥0</div>
+          <div class="kpi-sub" id="kpi-balance-sub">储蓄率</div>
+        </article>
+        <article class="kpi-card">
+          <div class="kpi-label"><span>净资产</span><span class="pill" id="kpi-acc-count">0 账户</span></div>
+          <div class="kpi-value" id="kpi-networth">¥0</div>
+          <div class="kpi-sub" id="kpi-networth-sub">资产 ¥0 · 负债 ¥0</div>
+        </article>
+      </section>
+
+      <section class="quick-budget-grid">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <p class="eyebrow">Quick Entry</p>
+              <h2 class="panel-title">闪电记一笔</h2>
+            </div>
+            <button type="button" class="btn-secondary" id="btn-open-add-modal">+ 详细记账</button>
+          </div>
+          <form class="quick-form" id="quick-add-form" autocomplete="off">
+            <input
+              type="text"
+              id="quick-add-input"
+              placeholder="试试：午餐 32 · +工资 12000 #工作 · 咖啡 28 招商卡"
+              aria-label="闪电记账输入框"
+            />
+            <button type="submit" class="btn-primary">记入</button>
+          </form>
+          <div class="quick-preview" id="quick-preview">
+            <span>支持自然语言解析：金额、+收入、#标签、账户名与自动分类</span>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <p class="eyebrow">Monthly Budget</p>
+              <h2 class="panel-title">月度预算预警</h2>
+            </div>
+            <span class="pill" id="budget-status-pill">健康</span>
+          </div>
+          <div class="budget-meta">
+            <span>已使用 <strong class="mono" id="budget-used-pct">0%</strong></span>
+            <label class="budget-edit-row">
+              <span>预算 ¥</span>
+              <input type="number" id="budget-input" min="0" step="100" aria-label="月度预算金额" />
+            </label>
+          </div>
+          <div class="budget-bar-track" role="progressbar" id="budget-progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <div class="budget-bar-fill" id="budget-bar-fill" style="width: 0%" data-status="ok"></div>
+          </div>
+          <div class="budget-meta">
+            <span id="budget-remaining-text">剩余可用 ¥0</span>
+            <span class="small muted">≥80% 预警 · &gt;100% 超支</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <div>
+            <p class="eyebrow">Transaction Ledger</p>
+            <h2 class="panel-title">账单明细</h2>
+          </div>
+          <div class="row">
+            <span class="small muted" id="ledger-count-label">共 0 笔</span>
+          </div>
+        </div>
+
+        <div class="sample-banner" id="sample-banner" hidden>
+          <span>当前包含预置示例账单与订阅，便于直观体验看板与图表。</span>
+          <button type="button" class="btn-secondary" id="btn-clear-sample">清空示例数据</button>
+        </div>
+
+        <div class="filter-bar">
+          <input type="search" id="filter-search" placeholder="搜索备注、分类或 #标签…" aria-label="搜索账单" />
+          <select id="filter-type" aria-label="按收支筛选">
+            <option value="all">全部收支</option>
+            <option value="expense">仅支出</option>
+            <option value="income">仅收入</option>
+          </select>
+          <select id="filter-category" aria-label="按分类筛选">
+            <option value="all">全部分类</option>
+          </select>
+          <select id="filter-account" aria-label="按账户筛选">
+            <option value="all">全部账户</option>
+          </select>
+        </div>
+
+        <ul class="tx-list" id="tx-list" aria-live="polite"></ul>
+      </section>
+    </main>
+
+    <!-- TAB 2: Analytics & Subscriptions -->
+    <main id="view-analytics" class="view-stack" role="tabpanel" aria-labelledby="tab-analytics" hidden>
+      <section class="grid-analytics-top">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <p class="eyebrow">Expense Breakdown</p>
+              <h2 class="panel-title">分类占比环形图</h2>
+            </div>
+            <span class="pill" id="donut-month-pill">2026-12</span>
+          </div>
+          <div class="donut-wrap">
+            <div id="donut-chart-slot"></div>
+            <ul class="legend-list" id="donut-legend"></ul>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <p class="eyebrow">6-Month Trajectory</p>
+              <h2 class="panel-title">近 6 个月收支与净资产趋势</h2>
+            </div>
+            <div class="chart-legend-inline">
+              <span><i class="swatch" style="background: var(--ok)"></i>收入</span>
+              <span><i class="swatch" style="background: var(--accent-warm)"></i>支出</span>
+              <span><i class="swatch" style="background: var(--accent)"></i>净资产</span>
+            </div>
+          </div>
+          <div id="trend-chart-slot"></div>
+          <div class="trend-readout" id="trend-readout">
+            <span>悬停柱状或圆点查看月度详情</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="grid-2">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <p class="eyebrow">Recurring Bills</p>
+              <h2 class="panel-title">固定订阅与周期账单</h2>
+            </div>
+            <div class="row">
+              <span class="pill" id="sub-monthly-pill">月均 ¥0</span>
+              <span class="pill warn" id="sub-yearly-pill">年化 ¥0</span>
+            </div>
+          </div>
+          <ul class="item-list" id="sub-list"></ul>
+          <form class="mini-form" id="sub-add-form">
+            <input type="text" id="sub-name" placeholder="订阅名称（如 Claude Pro）" required />
+            <input type="number" id="sub-amount" placeholder="金额 (¥)" min="0.01" step="0.01" required />
+            <select id="sub-cycle">
+              <option value="monthly">按月续费</option>
+              <option value="yearly">按年续费</option>
+            </select>
+            <input type="date" id="sub-next-date" required />
+            <button type="submit" class="btn-primary span-2">添加订阅追踪</button>
+          </form>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <p class="eyebrow">Net Worth &amp; Reports</p>
+              <h2 class="panel-title">多账户净资产管理</h2>
+            </div>
+            <div class="row">
+              <button type="button" class="btn-secondary" id="btn-export-md-month">本月报告 .md</button>
+              <button type="button" class="btn-secondary" id="btn-export-md-year">年度报告 .md</button>
+              <button type="button" class="btn-secondary" id="btn-export-csv">导出 CSV</button>
+            </div>
+          </div>
+
+          <div class="networth-summary">
+            <div class="nw-box"><small>总资产</small><strong id="nw-assets">¥0</strong></div>
+            <div class="nw-box"><small>总负债</small><strong id="nw-liabilities">¥0</strong></div>
+            <div class="nw-box"><small>净资产</small><strong id="nw-total">¥0</strong></div>
+          </div>
+
+          <ul class="item-list" id="acc-list"></ul>
+
+          <form class="mini-form" id="acc-add-form">
+            <input type="text" id="acc-name" placeholder="账户名称（如 工行储蓄卡）" required />
+            <select id="acc-type">
+              <option value="bank">储蓄卡</option>
+              <option value="credit">信用卡（负债填负数）</option>
+              <option value="invest">投资账户</option>
+              <option value="cash">现金 / 零钱</option>
+            </select>
+            <input type="number" id="acc-balance" placeholder="当前余额 (¥)" step="0.01" required />
+            <button type="submit" class="btn-primary">新增账户</button>
+          </form>
+        </div>
+      </section>
+    </main>
+
+    <!-- TAB 3: Import & Backup -->
+    <main id="view-import" class="view-stack" role="tabpanel" aria-labelledby="tab-import" hidden>
+      <section class="grid-2">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <p class="eyebrow">Bill Importer</p>
+              <h2 class="panel-title">微信 / 支付宝 / 通用 CSV 导入</h2>
+            </div>
+            <button type="button" class="btn-secondary" id="btn-load-sample-csv">载入示例账单体验</button>
+          </div>
+          <p class="small muted">纯本地浏览器解析，账单绝不上传服务器。自动识别微信、支付宝及通用表头，应用分类规则并自动去重。</p>
+
+          <div class="dropzone" id="csv-dropzone" style="margin-top: 14px;">
+            <p style="margin: 0 0 10px;">拖拽 CSV 文件到此处，或选择本地账单文件</p>
+            <label class="file-btn btn-primary">
+              <span>选择 CSV 文件</span>
+              <input type="file" id="csv-file-input" accept=".csv,text/csv" hidden />
+            </label>
+          </div>
+
+          <div id="csv-preview-box" hidden style="margin-top: 14px;">
+            <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
+              <div class="row">
+                <span class="pill" id="csv-format-badge">微信支付账单</span>
+                <span class="pill ok" id="csv-new-badge">新增 0 笔</span>
+                <span class="pill warn" id="csv-dup-badge">去重 0 笔</span>
+              </div>
+              <div class="row">
+                <button type="button" class="btn-quiet" id="btn-cancel-csv">取消</button>
+                <button type="button" class="btn-primary" id="btn-confirm-csv">确认导入</button>
+              </div>
+            </div>
+            <div class="preview-table-wrap">
+              <table class="preview-table">
+                <thead>
+                  <tr><th>日期</th><th>收支</th><th>金额</th><th>自动分类</th><th>备注</th></tr>
+                </thead>
+                <tbody id="csv-preview-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="view-stack">
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <p class="eyebrow">Auto Categorizer</p>
+                <h2 class="panel-title">自动分类规则引擎</h2>
+              </div>
+              <button type="button" class="btn-secondary" id="btn-reapply-rules">重新归类「其他」账单</button>
+            </div>
+            <form class="mini-form" id="rule-add-form" style="margin-top: 0; padding-top: 0; border-top: 0; margin-bottom: 12px;">
+              <input type="text" id="rule-keyword" placeholder="关键词（逗号分隔，如 星巴克,瑞幸）" required />
+              <select id="rule-category"></select>
+              <button type="submit" class="btn-primary span-2">添加分类规则</button>
+            </form>
+            <ul class="item-list" id="rule-list" style="max-height: 220px; overflow-y: auto;"></ul>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <p class="eyebrow">Theme &amp; Privacy Vault</p>
+                <h2 class="panel-title">外观与 AES-256-GCM 加密备份</h2>
+              </div>
+            </div>
+
+            <div class="row" style="justify-content: space-between; margin-bottom: 12px;">
+              <span class="small muted">主题模式</span>
+              <div class="row" id="theme-group">
+                <button type="button" class="btn-chip" data-theme-val="system" aria-pressed="true">跟随系统</button>
+                <button type="button" class="btn-chip" data-theme-val="light" aria-pressed="false">浅色</button>
+                <button type="button" class="btn-chip" data-theme-val="dark" aria-pressed="false">深色</button>
+              </div>
+            </div>
+
+            <div class="row" style="justify-content: space-between;">
+              <span class="small muted">色彩纸感</span>
+              <div class="row" id="palette-group">
+                <button type="button" class="btn-chip" data-palette-val="paper" aria-pressed="true">暖纸</button>
+                <button type="button" class="btn-chip" data-palette-val="moss" aria-pressed="false">青苔</button>
+              </div>
+            </div>
+
+            <hr class="divider" />
+
+            <div class="row" style="justify-content: space-between; margin-bottom: 12px;">
+              <span class="small muted">明文 JSON 备份</span>
+              <div class="row">
+                <button type="button" class="btn-secondary" id="btn-export-json">导出 JSON</button>
+                <label class="file-btn btn-secondary">
+                  <span>导入 JSON</span>
+                  <input type="file" id="json-import-input" accept=".json,application/json" hidden />
+                </label>
+              </div>
+            </div>
+
+            <div class="row" style="gap: 8px;">
+              <input type="password" id="vault-passphrase" placeholder="输入加密/解密口令（至少 4 位）" style="flex: 1;" />
+              <button type="button" class="btn-primary" id="btn-export-enc">加密导出</button>
+              <label class="file-btn btn-secondary">
+                <span>解密导入</span>
+                <input type="file" id="enc-import-input" accept=".json,application/json" hidden />
+              </label>
+            </div>
+            <p class="small muted" style="margin-top: 8px;">使用浏览器原生 Web Crypto API（PBKDF2-SHA256 200,000 次迭代 + AES-256-GCM 认证加密）。</p>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Command & Quick-Add Palette Modal -->
+  <dialog id="palette-modal" class="modal" aria-label="命令与闪电记账面板">
+    <div class="panel-head" style="margin-bottom: 10px;">
+      <strong style="font-family: var(--font-serif); font-size: 1.05rem;">命令与闪电记账</strong>
+      <kbd>ESC</kbd>
+    </div>
+    <input type="search" id="palette-input" placeholder="输入记账（如 咖啡 28）或搜索命令…" autocomplete="off" />
+    <ul class="palette-list" id="palette-list"></ul>
+  </dialog>
+
+  <!-- Shortcuts Modal -->
+  <dialog id="shortcuts-modal" class="modal" aria-label="键盘快捷键">
+    <div class="panel-head" style="margin-bottom: 8px;">
+      <strong style="font-family: var(--font-serif); font-size: 1.08rem;">键盘快捷键</strong>
+      <button type="button" class="btn-quiet" id="btn-close-shortcuts">关闭</button>
+    </div>
+    <dl class="shortcuts-list">
+      <div><dt><kbd>Ctrl</kbd> + <kbd>K</kbd></dt><dd>打开命令与闪电记账面板</dd></div>
+      <div><dt><kbd>1</kbd> / <kbd>2</kbd> / <kbd>3</kbd></dt><dd>切换 总览 / 图表 / 导入 视图</dd></div>
+      <div><dt><kbd>N</kbd></dt><dd>聚焦闪电记一笔输入框</dd></div>
+      <div><dt><kbd>[</kbd> / <kbd>]</kbd></dt><dd>切换上个月 / 下个月</dd></div>
+      <div><dt><kbd>?</kbd></dt><dd>打开或关闭快捷键说明</dd></div>
+    </dl>
+  </dialog>
+
+  <!-- Add / Edit Transaction Modal -->
+  <dialog id="tx-modal" class="modal" aria-label="编辑账单">
+    <div class="panel-head" style="margin-bottom: 6px;">
+      <strong id="tx-modal-title" style="font-family: var(--font-serif); font-size: 1.08rem;">新增账单</strong>
+      <button type="button" class="btn-quiet" id="btn-close-tx-modal">关闭</button>
+    </div>
+    <form id="tx-modal-form" class="form-grid">
+      <input type="hidden" id="tx-edit-id" />
+      <label>
+        收支类型
+        <select id="tx-edit-type">
+          <option value="expense">支出</option>
+          <option value="income">收入</option>
+        </select>
+      </label>
+      <label>
+        金额 (¥)
+        <input type="number" id="tx-edit-amount" min="0.01" step="0.01" required />
+      </label>
+      <label>
+        日期
+        <input type="date" id="tx-edit-date" required />
+      </label>
+      <label>
+        分类
+        <select id="tx-edit-category"></select>
+      </label>
+      <label>
+        账户
+        <select id="tx-edit-account"></select>
+      </label>
+      <label>
+        标签（空格分隔）
+        <input type="text" id="tx-edit-tags" placeholder="工作 报销" />
+      </label>
+      <label class="span-2">
+        备注说明
+        <input type="text" id="tx-edit-note" placeholder="消费或收入说明" required />
+      </label>
+      <div class="row span-2" style="justify-content: flex-end; margin-top: 6px;">
+        <button type="button" class="btn-secondary" id="btn-cancel-tx-modal">取消</button>
+        <button type="submit" class="btn-primary">保存账单</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
