@@ -98,7 +98,46 @@ export function getCategoryColor(category, type = "expense") {
 export function computeTxFingerprint(tx) {
   const amt = Number(tx.amount || 0).toFixed(2);
   const note = String(tx.note || "").trim().toLowerCase().replace(/\s+/g, " ");
-  return `${tx.date}|${tx.type}|${amt}|${note}`;
+  const toPart = tx.type === "transfer" && tx.toAccountId ? `|${tx.toAccountId}` : "";
+  return `${tx.date}|${tx.type}|${amt}|${note}${toPart}`;
+}
+
+export function applyAccountDelta(accounts = [], tx, direction = 1) {
+  if (!tx) return;
+  const amt = (Number(tx.amount) || 0) * direction;
+  if (tx.type === "transfer") {
+    const fromAcc = accounts.find((a) => a.id === tx.accountId);
+    const toAcc = accounts.find((a) => a.id === tx.toAccountId);
+    if (fromAcc) fromAcc.balance = Math.round((Number(fromAcc.balance || 0) - amt) * 100) / 100;
+    if (toAcc) toAcc.balance = Math.round((Number(toAcc.balance || 0) + amt) * 100) / 100;
+  } else {
+    const acc = accounts.find((a) => a.id === tx.accountId);
+    if (!acc) return;
+    const delta = tx.type === "income" ? amt : -amt;
+    acc.balance = Math.round((Number(acc.balance || 0) + delta) * 100) / 100;
+  }
+}
+
+function findAccountByToken(accounts, tok) {
+  if (!accounts.length || !tok || tok.length < 2) return null;
+  const tokLow = tok.toLowerCase();
+  return (
+    accounts.find((a) => {
+      const nameLow = a.name.toLowerCase();
+      return (
+        nameLow.includes(tokLow) ||
+        tokLow.includes(nameLow) ||
+        (tokLow.includes("招商") && nameLow.includes("招")) ||
+        (tokLow.includes("储蓄") && a.type === "bank") ||
+        (tokLow.includes("信用卡") && a.type === "credit") ||
+        (tokLow.includes("基金") && a.type === "invest") ||
+        (tokLow.includes("投资") && a.type === "invest") ||
+        (tokLow.includes("现金") && a.type === "cash") ||
+        (tokLow.includes("零钱") && a.type === "cash") ||
+        (tokLow.includes("微信") && nameLow.includes("微信"))
+      );
+    }) || null
+  );
 }
 
 export function applyCategorizationRules(text, rules = DEFAULT_RULES, preferredType = null) {
@@ -172,6 +211,58 @@ export function parseQuickEntry(input, { accounts = [], rules = DEFAULT_RULES, t
   let remainder = (text.slice(0, matchStart) + " " + text.slice(matchEnd).replace(/^元/, "")).trim();
   const tokens = remainder.split(/\s+/).filter(Boolean);
 
+  // Match transfer syntax: "转 招商卡->信用卡 3000" or "还款 3000 招商卡->信用卡"
+  const arrowMatch = remainder.match(/([^\s]+)\s*(?:->|→)\s*([^\s]+)/);
+  const isTransferIntent =
+    !explicitType &&
+    (Boolean(arrowMatch) || /^(?:转|转账|还款)\b/.test(remainder) || tokens.some((t) => /^(?:转账|还款)$/.test(t)));
+
+  if (isTransferIntent && accounts.length >= 2) {
+    let fromAcc = null;
+    let toAcc = null;
+    let cleanRemainder = remainder;
+
+    if (arrowMatch) {
+      fromAcc = findAccountByToken(accounts, arrowMatch[1]);
+      toAcc = findAccountByToken(accounts, arrowMatch[2]);
+      cleanRemainder = (remainder.slice(0, arrowMatch.index) + " " + remainder.slice(arrowMatch.index + arrowMatch[0].length)).trim();
+    } else {
+      const isRepay = /还款/.test(remainder);
+      for (const tok of tokens) {
+        const hit = findAccountByToken(accounts, tok);
+        if (hit) {
+          if (isRepay && hit.type === "credit" && !toAcc) toAcc = hit;
+          else if (!fromAcc) fromAcc = hit;
+          else if (!toAcc && hit.id !== fromAcc.id) toAcc = hit;
+        }
+      }
+    }
+
+    if (!fromAcc) fromAcc = accounts.find((a) => a.type === "bank") || accounts[0];
+    if (!toAcc || toAcc.id === fromAcc.id) {
+      toAcc =
+        (/还款/.test(remainder) && accounts.find((a) => a.type === "credit" && a.id !== fromAcc.id)) ||
+        accounts.find((a) => a.id !== fromAcc.id) ||
+        fromAcc;
+    }
+
+    const note = cleanRemainder.replace(/^(?:转|转账)\s*/, "").trim() || (/还款/.test(remainder) ? "信用卡还款" : `${fromAcc.name} → ${toAcc.name}`);
+    const tx = {
+      id: uid("tx"),
+      date,
+      type: "transfer",
+      amount: Math.round(amount * 100) / 100,
+      category: "账户转账",
+      accountId: fromAcc.id,
+      toAccountId: toAcc.id,
+      note,
+      tags,
+      source: "quick",
+    };
+    tx.fingerprint = computeTxFingerprint(tx);
+    return { ok: true, tx };
+  }
+
   // Match account from tokens
   let accountId = accounts[0]?.id || "acc-bank";
   const remainingTokens = [];
@@ -179,15 +270,7 @@ export function parseQuickEntry(input, { accounts = [], rules = DEFAULT_RULES, t
 
   for (const tok of tokens) {
     if (!matchedAccount && accounts.length > 0 && tok.length >= 2) {
-      const tokLow = tok.toLowerCase();
-      const acc = accounts.find((a) => {
-        const nameLow = a.name.toLowerCase();
-        return nameLow.includes(tokLow) || tokLow.includes(nameLow) ||
-          (tokLow.includes("招商") && nameLow.includes("招")) ||
-          (tokLow.includes("信用卡") && a.type === "credit") ||
-          (tokLow.includes("现金") && a.type === "cash") ||
-          (tokLow.includes("零钱") && a.type === "cash");
-      });
+      const acc = findAccountByToken(accounts, tok);
       if (acc) {
         accountId = acc.id;
         matchedAccount = true;
@@ -277,10 +360,15 @@ export function computeMonthlySummary(state, monthStr) {
   const txs = (state.transactions || []).filter((t) => String(t.date || "").startsWith(monthStr));
   let income = 0;
   let expense = 0;
+  let transferCount = 0;
   const catMap = new Map();
 
   for (const tx of txs) {
     const amt = Number(tx.amount) || 0;
+    if (tx.type === "transfer") {
+      transferCount += 1;
+      continue;
+    }
     if (tx.type === "income") {
       income += amt;
     } else {
@@ -316,7 +404,180 @@ export function computeMonthlySummary(state, monthStr) {
     remainingBudget: Math.round((budget - expense) * 100) / 100,
     categoryBreakdown,
     txCount: txs.length,
+    transferCount,
   };
+}
+
+export function computeCategoryBudgets(state, monthStr) {
+  const limits = state.categoryBudgets || {};
+  const summary = computeMonthlySummary(state, monthStr);
+  const spentMap = new Map(summary.categoryBreakdown.map((c) => [c.category, c.amount]));
+  const items = [];
+  for (const [category, rawLimit] of Object.entries(limits)) {
+    const limit = Number(rawLimit) || 0;
+    if (limit <= 0) continue;
+    const spent = Math.round((spentMap.get(category) || 0) * 100) / 100;
+    const pct = Math.round((spent / limit) * 1000) / 10;
+    const status = pct > 100 ? "over" : pct >= 80 ? "warn" : "ok";
+    items.push({
+      category,
+      color: getCategoryColor(category, "expense"),
+      spent,
+      limit,
+      pct,
+      status,
+      remaining: Math.round((limit - spent) * 100) / 100,
+    });
+  }
+  return items.sort((a, b) => b.pct - a.pct);
+}
+
+export function computeDailyHeatmap(state, monthStr, todayStr = formatDateISO()) {
+  const [y, m] = monthStr.split("-").map(Number);
+  const daysInMonth = new Date(y, m, 0).getDate();
+  const jsWeekday = new Date(y, m - 1, 1).getDay(); // 0=Sun..6=Sat
+  const firstWeekday = (jsWeekday + 6) % 7; // 0=Mon..6=Sun
+
+  const dailyMap = new Map();
+  for (const tx of state.transactions || []) {
+    if (tx.type !== "expense" || !String(tx.date || "").startsWith(monthStr)) continue;
+    const prev = dailyMap.get(tx.date) || { amount: 0, count: 0 };
+    prev.amount += Number(tx.amount) || 0;
+    prev.count += 1;
+    dailyMap.set(tx.date, prev);
+  }
+
+  let maxDaily = 0;
+  for (const v of dailyMap.values()) {
+    if (v.amount > maxDaily) maxDaily = v.amount;
+  }
+
+  const days = [];
+  let noSpendDays = 0;
+  const isCurrentMonth = todayStr.startsWith(monthStr);
+  const isFutureMonth = monthStr > todayStr.slice(0, 7);
+
+  for (let day = 1; day <= daysInMonth; day++) {
+    const date = `${monthStr}-${String(day).padStart(2, "0")}`;
+    const entry = dailyMap.get(date) || { amount: 0, count: 0 };
+    const amount = Math.round(entry.amount * 100) / 100;
+    let level = 0;
+    if (amount > 0 && maxDaily > 0) {
+      const ratio = amount / maxDaily;
+      level = ratio >= 0.75 ? 4 : ratio >= 0.45 ? 3 : ratio >= 0.18 ? 2 : 1;
+    }
+    const isFutureDay = isFutureMonth || (isCurrentMonth && date > todayStr);
+    if (!isFutureDay && amount === 0) noSpendDays += 1;
+    days.push({ date, day, amount, count: entry.count, level, isFuture: isFutureDay });
+  }
+
+  return { month: monthStr, firstWeekday, daysInMonth, noSpendDays, maxDaily: Math.round(maxDaily * 100) / 100, days };
+}
+
+export function computeMonthlyInsights(state, monthStr, todayStr = formatDateISO()) {
+  const cur = computeMonthlySummary(state, monthStr);
+  const prev = computeMonthlySummary(state, shiftMonth(monthStr, -1));
+  const heatmap = computeDailyHeatmap(state, monthStr, todayStr);
+
+  const momDeltaPct =
+    prev.expense > 0 ? Math.round(((cur.expense - prev.expense) / prev.expense) * 1000) / 10 : null;
+
+  let projectedExpense = cur.expense;
+  if (todayStr.startsWith(monthStr)) {
+    const elapsed = Math.max(1, Number(todayStr.slice(8, 10)) || 1);
+    projectedExpense = Math.round((cur.expense / elapsed) * heatmap.daysInMonth);
+  }
+
+  const monthExpenses = (state.transactions || []).filter(
+    (t) => t.type === "expense" && String(t.date || "").startsWith(monthStr)
+  );
+  let largestExpense = null;
+  for (const tx of monthExpenses) {
+    if (!largestExpense || Number(tx.amount) > Number(largestExpense.amount)) {
+      largestExpense = { note: tx.note, amount: Number(tx.amount), category: tx.category, date: tx.date };
+    }
+  }
+
+  return {
+    month: monthStr,
+    momDeltaPct,
+    prevExpense: prev.expense,
+    projectedExpense,
+    noSpendDays: heatmap.noSpendDays,
+    largestExpense,
+    topCategory: cur.categoryBreakdown[0] || null,
+  };
+}
+
+export function advanceSubscriptionDate(dateStr, cycle = "monthly") {
+  const [y, m, d] = String(dateStr || formatDateISO()).split("-").map(Number);
+  const targetYear = cycle === "yearly" ? y + 1 : y;
+  const targetMonth = cycle === "yearly" ? m : m + 1;
+  const maxDay = new Date(targetYear, targetMonth, 0).getDate();
+  const next = new Date(targetYear, targetMonth - 1, Math.min(d || 1, maxDay));
+  return formatDateISO(next);
+}
+
+export function postSubscription(state, subId, todayStr = formatDateISO()) {
+  const sub = (state.subscriptions || []).find((s) => s.id === subId);
+  if (!sub) return { ok: false, error: "未找到该订阅" };
+
+  const tx = {
+    id: uid("tx"),
+    date: todayStr,
+    type: "expense",
+    amount: Math.round((Number(sub.amount) || 0) * 100) / 100,
+    category: sub.category || "订阅",
+    accountId: sub.accountId || state.accounts?.[0]?.id || "acc-bank",
+    note: `${sub.name}（周期订阅）`,
+    tags: ["订阅"],
+    source: "subscription",
+  };
+  tx.fingerprint = computeTxFingerprint(tx);
+
+  state.transactions.push(tx);
+  applyAccountDelta(state.accounts, tx, 1);
+  sub.nextDate = advanceSubscriptionDate(sub.nextDate || todayStr, sub.cycle);
+  return { ok: true, tx, nextDate: sub.nextDate };
+}
+
+export function computeGoalsSummary(goals = [], todayStr = formatDateISO()) {
+  const today = new Date(`${todayStr}T00:00:00`);
+  return goals.map((g) => {
+    const target = Math.max(1, Number(g.target) || 1);
+    const current = Math.max(0, Number(g.current) || 0);
+    const remaining = Math.max(0, Math.round((target - current) * 100) / 100);
+    const pct = Math.min(100, Math.round((current / target) * 1000) / 10);
+    let monthsLeft = null;
+    let monthlyNeeded = null;
+    if (g.deadline && remaining > 0) {
+      const end = new Date(`${g.deadline}T00:00:00`);
+      if (Number.isFinite(end.getTime())) {
+        const diffDays = Math.max(1, Math.round((end.getTime() - today.getTime()) / 86400000));
+        monthsLeft = Math.max(1, Math.ceil(diffDays / 30));
+        monthlyNeeded = Math.round((remaining / monthsLeft) * 100) / 100;
+      }
+    }
+    return {
+      ...g,
+      target,
+      current,
+      remaining,
+      pct,
+      monthsLeft,
+      monthlyNeeded,
+      isComplete: current >= target,
+    };
+  });
+}
+
+export function contributeToGoal(state, goalId, amount) {
+  const amt = Math.round((Number(amount) || 0) * 100) / 100;
+  if (amt <= 0) return { ok: false, error: "存入金额必须大于 0" };
+  const goal = (state.goals || []).find((g) => g.id === goalId);
+  if (!goal) return { ok: false, error: "未找到该储蓄目标" };
+  goal.current = Math.round(((Number(goal.current) || 0) + amt) * 100) / 100;
+  return { ok: true, goal };
 }
 
 export function computeSixMonthTrend(state, endMonthStr) {
@@ -488,15 +749,23 @@ export function createDefaultState(now = new Date()) {
     { id: "sub-4", name: "云主机与域名续费", amount: 480, cycle: "yearly", nextDate: nextDays(42), category: "订阅", accountId: "acc-credit", active: true, source: "sample" },
   ];
 
+  const goals = [
+    { id: "goal-1", name: "应急备用金", target: 50000, current: 32000, deadline: nextDays(240), color: "#2f6f52", source: "sample" },
+    { id: "goal-2", name: "年度旅行基金", target: 12000, current: 7400, deadline: nextDays(150), color: "#4a7c8c", source: "sample" },
+  ];
+
   return {
-    version: 1,
+    version: 2,
     hasSampleData: true,
     monthlyBudget: 6000,
+    categoryBudgets: { 餐饮: 1500, 购物: 1000, 娱乐: 500 },
+    privacyMode: false,
     theme: "system",
     palette: "paper",
     accounts,
     transactions,
     subscriptions,
+    goals,
     rules: DEFAULT_RULES.map((r) => ({ ...r })),
   };
 }
@@ -504,10 +773,20 @@ export function createDefaultState(now = new Date()) {
 export function normalizeState(raw) {
   const base = createDefaultState();
   if (!raw || typeof raw !== "object") return base;
+  const catBudgets =
+    raw.categoryBudgets && typeof raw.categoryBudgets === "object"
+      ? Object.fromEntries(
+          Object.entries(raw.categoryBudgets)
+            .filter(([, v]) => Number.isFinite(Number(v)) && Number(v) > 0)
+            .map(([k, v]) => [k, Math.round(Number(v) * 100) / 100])
+        )
+      : {};
   return {
-    version: 1,
+    version: 2,
     hasSampleData: Boolean(raw.hasSampleData),
     monthlyBudget: Number.isFinite(Number(raw.monthlyBudget)) ? Math.max(0, Number(raw.monthlyBudget)) : base.monthlyBudget,
+    categoryBudgets: catBudgets,
+    privacyMode: Boolean(raw.privacyMode),
     theme: ["system", "light", "dark"].includes(raw.theme) ? raw.theme : "system",
     palette: ["paper", "moss"].includes(raw.palette) ? raw.palette : "paper",
     accounts: Array.isArray(raw.accounts) && raw.accounts.length > 0 ? raw.accounts : base.accounts,
@@ -515,6 +794,7 @@ export function normalizeState(raw) {
       ? raw.transactions.map((t) => ({ ...t, fingerprint: t.fingerprint || computeTxFingerprint(t) }))
       : [],
     subscriptions: Array.isArray(raw.subscriptions) ? raw.subscriptions : [],
+    goals: Array.isArray(raw.goals) ? raw.goals : [],
     rules: Array.isArray(raw.rules) && raw.rules.length > 0 ? raw.rules : base.rules,
   };
 }
@@ -525,6 +805,7 @@ export function clearSampleData(state) {
     hasSampleData: false,
     transactions: (state.transactions || []).filter((t) => t.source !== "sample"),
     subscriptions: (state.subscriptions || []).filter((s) => s.source !== "sample"),
+    goals: (state.goals || []).filter((g) => g.source !== "sample"),
   };
 }
 
@@ -556,12 +837,17 @@ export function exportLedgerCsv(transactions = [], accounts = []) {
   const lines = [header.join(",")];
   const sorted = [...transactions].sort((a, b) => String(b.date).localeCompare(String(a.date)));
   for (const tx of sorted) {
+    const typeLabel = tx.type === "income" ? "收入" : tx.type === "transfer" ? "转账" : "支出";
+    const accLabel =
+      tx.type === "transfer" && tx.toAccountId
+        ? `${accMap.get(tx.accountId) || tx.accountId || ""} → ${accMap.get(tx.toAccountId) || tx.toAccountId}`
+        : accMap.get(tx.accountId) || tx.accountId || "";
     lines.push([
       tx.date,
-      tx.type === "income" ? "收入" : "支出",
+      typeLabel,
       Number(tx.amount).toFixed(2),
       tx.category,
-      accMap.get(tx.accountId) || tx.accountId || "",
+      accLabel,
       tx.note || "",
       (tx.tags || []).join(" "),
     ].map(escapeCsv).join(","));
@@ -577,6 +863,7 @@ export function exportMarkdownReport(state, period) {
   const catMap = new Map();
   for (const tx of txs) {
     const amt = Number(tx.amount) || 0;
+    if (tx.type === "transfer") continue;
     if (tx.type === "income") income += amt;
     else {
       expense += amt;

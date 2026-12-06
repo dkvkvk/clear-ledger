@@ -4,13 +4,19 @@ import {
   ACCOUNT_TYPES,
   EXPENSE_CATEGORIES,
   INCOME_CATEGORIES,
+  applyAccountDelta,
   applyCategorizationRules,
   clearSampleData,
+  computeCategoryBudgets,
+  computeDailyHeatmap,
+  computeGoalsSummary,
+  computeMonthlyInsights,
   computeMonthlySummary,
   computeNetWorth,
   computeSixMonthTrend,
   computeSubscriptionsSummary,
   computeTxFingerprint,
+  contributeToGoal,
   decryptBackup,
   encryptBackup,
   exportLedgerCsv,
@@ -22,6 +28,7 @@ import {
   loadState,
   normalizeState,
   parseQuickEntry,
+  postSubscription,
   saveState,
   shiftMonth,
   uid,
@@ -67,6 +74,13 @@ function applyTheme() {
   const resolved = state.theme === "system" ? (prefersDark ? "dark" : "light") : state.theme;
   document.documentElement.dataset.theme = resolved;
   document.documentElement.dataset.palette = state.palette || "paper";
+  document.documentElement.dataset.privacy = state.privacyMode ? "true" : "false";
+
+  const privBtn = $("#btn-privacy");
+  if (privBtn) {
+    privBtn.setAttribute("aria-pressed", String(Boolean(state.privacyMode)));
+    privBtn.textContent = state.privacyMode ? "已隐匿" : "隐匿";
+  }
 
   $$("#theme-group [data-theme-val]").forEach((btn) => {
     btn.setAttribute("aria-pressed", String(btn.dataset.themeVal === state.theme));
@@ -123,6 +137,12 @@ function populateSelectOptions() {
       return `<option value="${esc(c.name)}" data-type="${isInc ? "income" : "expense"}">${esc(c.name)}${isInc ? "（收入）" : ""}</option>`;
     }).join("");
   }
+
+  // Category sub-budget select
+  const catBudgetSel = $("#cat-budget-select");
+  if (catBudgetSel && catBudgetSel.options.length === 0) {
+    catBudgetSel.innerHTML = EXPENSE_CATEGORIES.map((c) => `<option value="${esc(c.name)}">${esc(c.name)}</option>`).join("");
+  }
 }
 
 function renderOverview() {
@@ -134,7 +154,7 @@ function renderOverview() {
 
   // KPIs
   const monthTxs = state.transactions.filter((t) => String(t.date || "").startsWith(activeMonth));
-  const expCount = monthTxs.filter((t) => t.type !== "income").length;
+  const expCount = monthTxs.filter((t) => t.type === "expense").length;
   const incCount = monthTxs.filter((t) => t.type === "income").length;
   const [y, m] = activeMonth.split("-").map(Number);
   const daysInMonth = new Date(y, m, 0).getDate();
@@ -180,6 +200,30 @@ function renderOverview() {
     ? `剩余可用 ${formatCurrency(summary.remainingBudget)}`
     : `已超出预算 ${formatCurrency(Math.abs(summary.remainingBudget))}`;
 
+  // Category Sub-Budgets
+  const catBudgets = computeCategoryBudgets(state, activeMonth);
+  $("#cat-budget-summary-count").textContent = `(${catBudgets.length} 项)`;
+  const catBudgetList = $("#cat-budget-list");
+  if (catBudgets.length === 0) {
+    catBudgetList.innerHTML = `<li class="small muted">尚未设置分类限额，可在下方按分类单独控预算。</li>`;
+  } else {
+    catBudgetList.innerHTML = catBudgets.map((cb) => `
+      <li class="cat-budget-item">
+        <div class="cat-budget-top">
+          <span><i class="cat-dot" style="background: ${esc(cb.color)}; display: inline-block; margin-right: 6px;"></i><strong>${esc(cb.category)}</strong></span>
+          <span class="row" style="gap: 6px;">
+            <span class="mono money-val">${esc(formatCurrency(cb.spent))} / ${esc(formatCurrency(cb.limit))}</span>
+            <span class="muted">(${cb.pct}%)</span>
+            <button type="button" class="btn-danger-quiet" style="padding: 1px 5px; font-size: 0.74rem;" data-action="del-cat-budget" data-cat="${esc(cb.category)}">×</button>
+          </span>
+        </div>
+        <div class="cat-budget-bar">
+          <div class="cat-budget-bar-fill" style="width: ${Math.min(100, cb.pct)}%" data-status="${cb.status}"></div>
+        </div>
+      </li>
+    `).join("");
+  }
+
   // Sample banner
   $("#sample-banner").hidden = !state.hasSampleData;
 
@@ -194,9 +238,9 @@ function renderOverview() {
     .filter((tx) => {
       if (fType !== "all" && tx.type !== fType) return false;
       if (fCat !== "all" && tx.category !== fCat) return false;
-      if (fAcc !== "all" && tx.accountId !== fAcc) return false;
+      if (fAcc !== "all" && tx.accountId !== fAcc && tx.toAccountId !== fAcc) return false;
       if (q) {
-        const hay = `${tx.note} ${tx.category} ${(tx.tags || []).join(" ")} ${accMap.get(tx.accountId) || ""}`.toLowerCase();
+        const hay = `${tx.date} ${tx.note} ${tx.category} ${(tx.tags || []).join(" ")} ${accMap.get(tx.accountId) || ""} ${accMap.get(tx.toAccountId) || ""}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -212,10 +256,17 @@ function renderOverview() {
   }
 
   listEl.innerHTML = filtered.map((tx) => {
-    const color = getCategoryColor(tx.category, tx.type);
-    const accName = accMap.get(tx.accountId) || "未指定账户";
+    const isTransfer = tx.type === "transfer";
+    const color = isTransfer ? "var(--accent)" : getCategoryColor(tx.category, tx.type);
+    const accName = isTransfer
+      ? `${accMap.get(tx.accountId) || "转出"} → ${accMap.get(tx.toAccountId) || "转入"}`
+      : accMap.get(tx.accountId) || "未指定账户";
     const tagsHtml = (tx.tags || []).map((t) => `<span class="tag-chip">#${esc(t)}</span>`).join("");
-    const signAmt = tx.type === "income" ? `+${formatCurrency(tx.amount)}` : `-${formatCurrency(tx.amount)}`;
+    const signAmt = isTransfer
+      ? `⇄ ${formatCurrency(tx.amount)}`
+      : tx.type === "income"
+      ? `+${formatCurrency(tx.amount)}`
+      : `-${formatCurrency(tx.amount)}`;
     return `
       <li class="tx-row" data-tx-id="${esc(tx.id)}">
         <div class="tx-left">
@@ -234,7 +285,7 @@ function renderOverview() {
           </div>
         </div>
         <div class="tx-right">
-          <span class="tx-amount ${tx.type === "income" ? "income" : "expense"}">${esc(signAmt)}</span>
+          <span class="tx-amount ${tx.type}">${esc(signAmt)}</span>
           <button type="button" class="btn-quiet" data-action="edit-tx" data-id="${esc(tx.id)}">编辑</button>
           <button type="button" class="btn-danger-quiet" data-action="del-tx" data-id="${esc(tx.id)}">删除</button>
         </div>
@@ -245,6 +296,82 @@ function renderOverview() {
 
 function renderAnalytics() {
   const summary = computeMonthlySummary(state, activeMonth);
+  const insights = computeMonthlyInsights(state, activeMonth);
+  const heatmap = computeDailyHeatmap(state, activeMonth);
+
+  // Smart Monthly Insights
+  const momEl = $("#ins-mom");
+  if (insights.momDeltaPct === null) {
+    momEl.textContent = "首月无对比";
+    momEl.className = "mono";
+  } else {
+    const sign = insights.momDeltaPct > 0 ? "+" : "";
+    momEl.textContent = `${sign}${insights.momDeltaPct}%`;
+    momEl.className = `mono ${insights.momDeltaPct <= 0 ? "down" : "up"}`;
+  }
+  $("#ins-mom-sub").textContent = `上月支出 ${formatCurrency(insights.prevExpense)}`;
+  $("#ins-nospend").textContent = `${insights.noSpendDays} 天`;
+  $("#ins-projected").textContent = formatCurrency(insights.projectedExpense);
+  $("#ins-projected-sub").textContent = summary.budget > 0
+    ? (insights.projectedExpense > summary.budget ? `预计超预算 ${formatCurrency(insights.projectedExpense - summary.budget)}` : `预计控制在预算内`)
+    : "按当前日均节奏";
+  if (insights.largestExpense) {
+    $("#ins-largest").textContent = formatCurrency(insights.largestExpense.amount);
+    $("#ins-largest-sub").textContent = `${insights.largestExpense.note} · ${insights.largestExpense.category}`;
+  } else {
+    $("#ins-largest").textContent = "¥0";
+    $("#ins-largest-sub").textContent = "本月暂无支出";
+  }
+
+  // Daily Spending Heatmap
+  $("#heatmap-nospend-pill").textContent = `零消费 ${heatmap.noSpendDays} 天`;
+  const calGrid = $("#daily-heatmap-grid");
+  const blanks = Array.from({ length: heatmap.firstWeekday }, () => `<span class="cal-cell empty" aria-hidden="true"></span>`).join("");
+  const dayCells = heatmap.days.map((d) => `
+    <button
+      type="button"
+      class="cal-cell ${d.isFuture ? "future" : ""}"
+      data-level="${d.level}"
+      data-date="${esc(d.date)}"
+      title="${esc(d.date)}：${d.amount > 0 ? `${formatCurrency(d.amount)} (${d.count} 笔)` : "零消费日"}"
+    >
+      <span>${d.day}</span>
+      ${d.amount > 0 ? `<span class="cal-cell-amt money-val">${d.amount >= 1000 ? `${(d.amount / 1000).toFixed(1)}k` : Math.round(d.amount)}</span>` : ""}
+    </button>
+  `).join("");
+  calGrid.innerHTML = blanks + dayCells;
+
+  // Savings Goals
+  const goals = computeGoalsSummary(state.goals || []);
+  $("#goals-total-pill").textContent = `${goals.length} 个目标`;
+  const goalList = $("#goal-list");
+  if (goals.length === 0) {
+    goalList.innerHTML = `<li class="empty-state">暂无攒钱目标，在下方设定你的第一个目标吧。</li>`;
+  } else {
+    goalList.innerHTML = goals.map((g) => `
+      <li class="goal-row">
+        <div class="goal-head">
+          <div class="row" style="gap: 7px;">
+            <span class="cat-dot" style="background: ${esc(g.color || "var(--ok)")}"></span>
+            <strong>${esc(g.name)}</strong>
+            ${g.isComplete ? `<span class="pill ok">已达成</span>` : `<span class="badge mono">${g.pct}%</span>`}
+          </div>
+          <div class="row" style="gap: 6px;">
+            <button type="button" class="btn-secondary" style="padding: 4px 10px; font-size: 0.78rem;" data-action="deposit-goal" data-id="${esc(g.id)}">+ 存入</button>
+            <button type="button" class="btn-danger-quiet" data-action="del-goal" data-id="${esc(g.id)}">删除</button>
+          </div>
+        </div>
+        <div class="goal-bar">
+          <div class="goal-bar-fill" style="width: ${g.pct}%; background: ${esc(g.color || "var(--ok)")}"></div>
+        </div>
+        <div class="goal-foot">
+          <span class="mono money-val">已存 ${esc(formatCurrency(g.current))} / 目标 ${esc(formatCurrency(g.target))}</span>
+          <span>${g.isComplete ? "恭喜完成目标！" : g.monthlyNeeded ? `建议月存 ${formatCurrency(g.monthlyNeeded)}（剩 ${g.monthsLeft} 个月）` : `还差 ${formatCurrency(g.remaining)}`}</span>
+        </div>
+      </li>
+    `).join("");
+  }
+
   $("#donut-month-pill").textContent = activeMonth;
   $("#donut-chart-slot").innerHTML = buildDonutSvg(summary.categoryBreakdown, summary.expense);
 
@@ -310,7 +437,8 @@ function renderAnalytics() {
             <div class="small muted">折合 ${formatCurrency(sub.monthlyCost)}/月 · ${formatCurrency(sub.yearlyCost)}/年</div>
           </div>
           <div class="row">
-            <strong class="mono">${esc(formatCurrency(sub.amount))}</strong>
+            <strong class="mono money-val">${esc(formatCurrency(sub.amount))}</strong>
+            <button type="button" class="btn-secondary" style="padding: 4px 9px; font-size: 0.78rem;" data-action="post-sub" data-id="${esc(sub.id)}" title="记入本月支出并推进下期续费日">记入本月</button>
             <button type="button" class="btn-quiet" data-action="toggle-sub" data-id="${esc(sub.id)}">${sub.active === false ? "恢复" : "暂停"}</button>
             <button type="button" class="btn-danger-quiet" data-action="del-sub" data-id="${esc(sub.id)}">删除</button>
           </div>
@@ -377,11 +505,14 @@ function updateQuickPreview() {
   }
   const { tx } = res;
   const accName = state.accounts.find((a) => a.id === tx.accountId)?.name || "";
+  const toAccName = tx.toAccountId ? state.accounts.find((a) => a.id === tx.toAccountId)?.name || "" : "";
   const tags = tx.tags.map((t) => `<span class="tag-chip">#${esc(t)}</span>`).join("");
+  const typeLabel = tx.type === "income" ? "收入" : tx.type === "transfer" ? "转账" : "支出";
+  const accBadge = tx.type === "transfer" && toAccName ? `${accName} → ${toAccName}` : accName;
   box.innerHTML = `
-    <span class="pill ${tx.type === "income" ? "ok" : ""}">${tx.type === "income" ? "收入" : "支出"} ${esc(formatCurrency(tx.amount))}</span>
+    <span class="pill ${tx.type === "income" ? "ok" : ""}">${typeLabel} ${esc(formatCurrency(tx.amount))}</span>
     <span class="badge">${esc(tx.category)}</span>
-    <span class="badge">${esc(accName)}</span>
+    <span class="badge">${esc(accBadge)}</span>
     <span class="small">${esc(tx.note)}</span>
     ${tags}
   `;
@@ -390,31 +521,40 @@ function updateQuickPreview() {
 function commitTransaction(tx, isEdit = false) {
   if (isEdit) {
     const idx = state.transactions.findIndex((t) => t.id === tx.id);
-    if (idx >= 0) state.transactions[idx] = tx;
+    if (idx >= 0) {
+      applyAccountDelta(state.accounts, state.transactions[idx], -1);
+      state.transactions[idx] = tx;
+      applyAccountDelta(state.accounts, tx, 1);
+    }
   } else {
     state.transactions.unshift(tx);
-    // Adjust account balance gently on newly added transactions
-    const acc = state.accounts.find((a) => a.id === tx.accountId);
-    if (acc) {
-      acc.balance = Math.round((Number(acc.balance) + (tx.type === "income" ? tx.amount : -tx.amount)) * 100) / 100;
-    }
+    applyAccountDelta(state.accounts, tx, 1);
   }
   activeMonth = tx.date.slice(0, 7);
   persistAndRender();
 }
 
 /* Edit / Add Modal */
-function populateTxModalCategories(type, selected) {
-  const cats = type === "income" ? INCOME_CATEGORIES : EXPENSE_CATEGORIES;
-  const sel = $("#tx-edit-category");
-  sel.innerHTML = cats.map((c) => `<option value="${esc(c.name)}">${esc(c.name)}</option>`).join("");
-  sel.value = cats.some((c) => c.name === selected) ? selected : cats[0].name;
+function syncTxModalTypeUI(type, selectedCategory) {
+  const isTransfer = type === "transfer";
+  $("#tx-category-wrap").hidden = isTransfer;
+  $("#tx-to-account-wrap").hidden = !isTransfer;
+  $("#tx-account-label").textContent = isTransfer ? "转出账户" : "账户";
+  if (!isTransfer) {
+    const cats = type === "income" ? INCOME_CATEGORIES : EXPENSE_CATEGORIES;
+    const sel = $("#tx-edit-category");
+    sel.innerHTML = cats.map((c) => `<option value="${esc(c.name)}">${esc(c.name)}</option>`).join("");
+    sel.value = cats.some((c) => c.name === selectedCategory) ? selectedCategory : cats[0].name;
+  }
 }
 
 function openTxModal(existingTx = null) {
   const modal = $("#tx-modal");
   const accSel = $("#tx-edit-account");
-  accSel.innerHTML = state.accounts.map((a) => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join("");
+  const toAccSel = $("#tx-edit-to-account");
+  const accHtml = state.accounts.map((a) => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join("");
+  accSel.innerHTML = accHtml;
+  toAccSel.innerHTML = accHtml;
 
   if (existingTx) {
     $("#tx-modal-title").textContent = "编辑账单";
@@ -422,8 +562,9 @@ function openTxModal(existingTx = null) {
     $("#tx-edit-type").value = existingTx.type;
     $("#tx-edit-amount").value = existingTx.amount;
     $("#tx-edit-date").value = existingTx.date;
-    populateTxModalCategories(existingTx.type, existingTx.category);
+    syncTxModalTypeUI(existingTx.type, existingTx.category);
     accSel.value = existingTx.accountId;
+    toAccSel.value = existingTx.toAccountId || state.accounts[1]?.id || state.accounts[0]?.id || "";
     $("#tx-edit-tags").value = (existingTx.tags || []).join(" ");
     $("#tx-edit-note").value = existingTx.note || "";
   } else {
@@ -432,8 +573,9 @@ function openTxModal(existingTx = null) {
     $("#tx-edit-type").value = "expense";
     $("#tx-edit-amount").value = "";
     $("#tx-edit-date").value = formatDateISO();
-    populateTxModalCategories("expense", "餐饮");
+    syncTxModalTypeUI("expense", "餐饮");
     accSel.value = state.accounts[0]?.id || "";
+    toAccSel.value = state.accounts[1]?.id || state.accounts[0]?.id || "";
     $("#tx-edit-tags").value = "";
     $("#tx-edit-note").value = "";
   }
@@ -450,8 +592,9 @@ function getPaletteActions(query) {
     const parsed = parseQuickEntry(q, { accounts: state.accounts, rules: state.rules, today: formatDateISO() });
     if (parsed.ok) {
       const { tx } = parsed;
+      const prefix = tx.type === "income" ? "+" : tx.type === "transfer" ? "⇄" : "-";
       actions.push({
-        label: `⚡ 闪电记账：${tx.note} (${tx.type === "income" ? "+" : "-"}${formatCurrency(tx.amount)} · ${tx.category})`,
+        label: `⚡ 闪电记账：${tx.note} (${prefix}${formatCurrency(tx.amount)} · ${tx.category})`,
         hint: "Enter",
         run: () => {
           commitTransaction(tx);
@@ -473,6 +616,11 @@ function getPaletteActions(query) {
     { label: "导出全部账单 CSV", hint: ".csv", run: () => {
       downloadFile(`clear-ledger-${formatDateISO()}.csv`, exportLedgerCsv(state.transactions, state.accounts), "text/csv;charset=utf-8");
       showToast("已导出 CSV 账单");
+    } },
+    { label: "开启 / 关闭隐私护盾（隐藏金额）", hint: "P", run: () => {
+      state.privacyMode = !state.privacyMode;
+      persistAndRender();
+      showToast(state.privacyMode ? "隐私护盾已开启（悬停金额可临时查看）" : "隐私护盾已关闭");
     } },
     { label: "切换浅色 / 深色主题", hint: "外观", run: () => {
       state.theme = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
@@ -579,7 +727,12 @@ function bindEvents() {
     renderAll();
   });
 
-  // Topbar modals
+  // Topbar modals & Privacy toggle
+  $("#btn-privacy").addEventListener("click", () => {
+    state.privacyMode = !state.privacyMode;
+    persistAndRender();
+    showToast(state.privacyMode ? "隐私护盾已开启（悬停金额可临时查看）" : "隐私护盾已关闭");
+  });
   $("#btn-open-palette").addEventListener("click", openPalette);
   $("#btn-open-shortcuts").addEventListener("click", () => $("#shortcuts-modal").showModal());
   $("#btn-close-shortcuts").addEventListener("click", () => $("#shortcuts-modal").close());
@@ -600,12 +753,88 @@ function bindEvents() {
     showToast(`已记入：${res.tx.note} ${formatCurrency(res.tx.amount)}`);
   });
 
-  // Budget inline edit
+  // Budget inline edit & category sub-budgets
   $("#budget-input").addEventListener("change", (e) => {
     const val = Math.max(0, Number(e.target.value) || 0);
     state.monthlyBudget = val;
     persistAndRender();
     showToast(`月度预算已更新为 ${formatCurrency(val)}`);
+  });
+
+  $("#cat-budget-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const cat = $("#cat-budget-select").value;
+    const amt = Math.round((Number($("#cat-budget-amount").value) || 0) * 100) / 100;
+    if (!cat || amt <= 0) return;
+    if (!state.categoryBudgets) state.categoryBudgets = {};
+    state.categoryBudgets[cat] = amt;
+    $("#cat-budget-amount").value = "";
+    persistAndRender();
+    showToast(`已设定「${cat}」月限额 ${formatCurrency(amt)}`);
+  });
+
+  $("#cat-budget-list").addEventListener("click", (e) => {
+    const btn = e.target.closest('button[data-action="del-cat-budget"]');
+    if (!btn || !state.categoryBudgets) return;
+    delete state.categoryBudgets[btn.dataset.cat];
+    persistAndRender();
+    showToast(`已移除「${btn.dataset.cat}」分类限额`);
+  });
+
+  // Daily heatmap click -> filter ledger to that exact date
+  $("#daily-heatmap-grid").addEventListener("click", (e) => {
+    const cell = e.target.closest(".cal-cell[data-date]");
+    if (!cell) return;
+    const date = cell.dataset.date;
+    $("#filter-search").value = date;
+    switchView("overview");
+    showToast(`已筛选 ${date} 当日账单`);
+  });
+
+  // Savings Goals
+  $("#goal-add-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const name = $("#goal-name").value.trim();
+    const target = Number($("#goal-target").value) || 0;
+    const current = Math.max(0, Number($("#goal-current").value) || 0);
+    const deadline = $("#goal-deadline").value || "";
+    if (!name || target <= 0) return;
+    if (!state.goals) state.goals = [];
+    const palette = ["#2f6f52", "#4a7c8c", "#b97d3b", "#796fa3"];
+    state.goals.push({
+      id: uid("goal"),
+      name,
+      target,
+      current,
+      deadline,
+      color: palette[state.goals.length % palette.length],
+    });
+    $("#goal-name").value = "";
+    $("#goal-target").value = "";
+    $("#goal-current").value = "0";
+    persistAndRender();
+    showToast(`已新增目标「${name}」`);
+  });
+
+  $("#goal-list").addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-action]");
+    if (!btn) return;
+    const id = btn.dataset.id;
+    if (btn.dataset.action === "del-goal") {
+      state.goals = (state.goals || []).filter((g) => g.id !== id);
+      persistAndRender();
+      showToast("已删除储蓄目标");
+    } else if (btn.dataset.action === "deposit-goal") {
+      const raw = window.prompt("请输入本次存入金额 (¥)：", "500");
+      if (raw === null) return;
+      const res = contributeToGoal(state, id, Number(raw));
+      if (!res.ok) {
+        showToast(res.error);
+        return;
+      }
+      persistAndRender();
+      showToast(`已向「${res.goal.name}」存入 ${formatCurrency(Number(raw))}`);
+    }
   });
 
   // Clear sample data
@@ -627,9 +856,11 @@ function bindEvents() {
     if (!btn) return;
     const id = btn.dataset.id;
     if (btn.dataset.action === "del-tx") {
+      const existing = state.transactions.find((t) => t.id === id);
+      if (existing) applyAccountDelta(state.accounts, existing, -1);
       state.transactions = state.transactions.filter((t) => t.id !== id);
       persistAndRender();
-      showToast("已删除该笔账单");
+      showToast("已删除该笔账单并同步账户余额");
     } else if (btn.dataset.action === "edit-tx") {
       const tx = state.transactions.find((t) => t.id === id);
       if (tx) openTxModal(tx);
@@ -640,25 +871,33 @@ function bindEvents() {
   $("#btn-open-add-modal").addEventListener("click", () => openTxModal(null));
   $("#btn-close-tx-modal").addEventListener("click", () => $("#tx-modal").close());
   $("#btn-cancel-tx-modal").addEventListener("click", () => $("#tx-modal").close());
-  $("#tx-edit-type").addEventListener("change", (e) => populateTxModalCategories(e.target.value));
+  $("#tx-edit-type").addEventListener("change", (e) => syncTxModalTypeUI(e.target.value));
   $("#tx-modal-form").addEventListener("submit", (e) => {
     e.preventDefault();
     const editId = $("#tx-edit-id").value;
+    const type = $("#tx-edit-type").value;
+    const accountId = $("#tx-edit-account").value;
+    const toAccountId = type === "transfer" ? $("#tx-edit-to-account").value : undefined;
+    if (type === "transfer" && accountId === toAccountId) {
+      showToast("转出账户与转入账户不能相同");
+      return;
+    }
     const tx = {
       id: editId || uid("tx"),
-      type: $("#tx-edit-type").value,
+      type,
       amount: Math.round((Number($("#tx-edit-amount").value) || 0) * 100) / 100,
       date: $("#tx-edit-date").value || formatDateISO(),
-      category: $("#tx-edit-category").value,
-      accountId: $("#tx-edit-account").value,
-      note: $("#tx-edit-note").value.trim() || "日常账单",
+      category: type === "transfer" ? "账户转账" : $("#tx-edit-category").value,
+      accountId,
+      ...(toAccountId ? { toAccountId } : {}),
+      note: $("#tx-edit-note").value.trim() || (type === "transfer" ? "账户转账" : "日常账单"),
       tags: $("#tx-edit-tags").value.trim().split(/\s+/).filter(Boolean).map((t) => t.replace(/^#/, "")),
       source: "manual",
     };
     tx.fingerprint = computeTxFingerprint(tx);
     commitTransaction(tx, Boolean(editId));
     $("#tx-modal").close();
-    showToast(editId ? "账单已更新" : "已添加新账单");
+    showToast(editId ? "账单已更新" : type === "transfer" ? "已记录账户转账并同步余额" : "已添加新账单");
   });
 
   // Subscriptions
@@ -689,6 +928,12 @@ function bindEvents() {
       state.subscriptions = state.subscriptions.filter((s) => s.id !== id);
       persistAndRender();
       showToast("已删除订阅");
+    } else if (btn.dataset.action === "post-sub") {
+      const res = postSubscription(state, id, formatDateISO());
+      if (res.ok) {
+        persistAndRender();
+        showToast(`已记入账单，下期续费日推进至 ${res.nextDate}`);
+      }
     } else if (btn.dataset.action === "toggle-sub") {
       const sub = state.subscriptions.find((s) => s.id === id);
       if (sub) {
@@ -930,6 +1175,10 @@ function bindEvents() {
       e.preventDefault();
       switchView("overview");
       $("#quick-add-input").focus();
+    } else if (e.key.toLowerCase() === "p") {
+      state.privacyMode = !state.privacyMode;
+      persistAndRender();
+      showToast(state.privacyMode ? "隐私护盾已开启" : "隐私护盾已关闭");
     } else if (e.key === "[") {
       activeMonth = shiftMonth(activeMonth, -1);
       renderAll();
@@ -951,4 +1200,9 @@ if ("serviceWorker" in navigator) {
 }
 
 bindEvents();
-renderAll();
+const initialHash = window.location.hash.replace(/^#/, "");
+if (initialHash === "analytics" || initialHash === "import") {
+  switchView(initialHash);
+} else {
+  renderAll();
+}

@@ -9,6 +9,19 @@
   <link rel="icon" type="image/svg+xml" href="icon.svg" />
   <link rel="manifest" href="manifest.webmanifest" />
   <link rel="stylesheet" href="styles.css" />
+  <script>
+    (function () {
+      try {
+        var raw = localStorage.getItem("clear-ledger:v1");
+        var st = raw ? JSON.parse(raw) : null;
+        var mode = (st && st.theme) || "system";
+        var dark = mode === "dark" || (mode === "system" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+        document.documentElement.dataset.theme = dark ? "dark" : "light";
+        if (st && st.palette) document.documentElement.dataset.palette = st.palette;
+        if (st && st.privacyMode) document.documentElement.dataset.privacy = "true";
+      } catch (e) {}
+    })();
+  </script>
 </head>
 <body>
   <div class="ambient-glow" aria-hidden="true"></div>
@@ -35,6 +48,7 @@
           <span class="month-label" id="active-month-label">2026-12</span>
           <button type="button" id="btn-next-month" title="下个月" aria-label="下个月">›</button>
         </div>
+        <button type="button" class="icon-btn" id="btn-privacy" title="隐私护盾：隐藏金额 (P)" aria-pressed="false">隐匿</button>
         <button type="button" class="icon-btn" id="btn-open-palette" title="命令与闪电记账 (Ctrl+K)">⌘K</button>
         <button type="button" class="icon-btn" id="btn-open-shortcuts" title="快捷键 (?)">?</button>
       </div>
@@ -78,13 +92,13 @@
             <input
               type="text"
               id="quick-add-input"
-              placeholder="试试：午餐 32 · +工资 12000 #工作 · 咖啡 28 招商卡"
+              placeholder="试试：午餐 32 · +工资 12000 · 还款 3000 招商卡->信用卡"
               aria-label="闪电记账输入框"
             />
             <button type="submit" class="btn-primary">记入</button>
           </form>
           <div class="quick-preview" id="quick-preview">
-            <span>支持自然语言解析：金额、+收入、#标签、账户名与自动分类</span>
+            <span>支持自然语言：金额、+收入、#标签、账户名、以及 账户A->账户B 转账还款</span>
           </div>
         </div>
 
@@ -92,14 +106,14 @@
           <div class="panel-head">
             <div>
               <p class="eyebrow">Monthly Budget</p>
-              <h2 class="panel-title">月度预算预警</h2>
+              <h2 class="panel-title">月度预算与分类限额</h2>
             </div>
             <span class="pill" id="budget-status-pill">健康</span>
           </div>
           <div class="budget-meta">
             <span>已使用 <strong class="mono" id="budget-used-pct">0%</strong></span>
             <label class="budget-edit-row">
-              <span>预算 ¥</span>
+              <span>总预算 ¥</span>
               <input type="number" id="budget-input" min="0" step="100" aria-label="月度预算金额" />
             </label>
           </div>
@@ -110,6 +124,15 @@
             <span id="budget-remaining-text">剩余可用 ¥0</span>
             <span class="small muted">≥80% 预警 · &gt;100% 超支</span>
           </div>
+          <details class="cat-budget-details" id="cat-budget-details">
+            <summary>分类子预算 <span class="muted" id="cat-budget-summary-count">(0 项)</span></summary>
+            <ul class="cat-budget-list" id="cat-budget-list"></ul>
+            <form class="cat-budget-form" id="cat-budget-form">
+              <select id="cat-budget-select" aria-label="选择分类"></select>
+              <input type="number" id="cat-budget-amount" placeholder="月限额 (¥)" min="1" step="50" required />
+              <button type="submit" class="btn-secondary">设定</button>
+            </form>
+          </details>
         </div>
       </section>
 
@@ -132,9 +155,10 @@
         <div class="filter-bar">
           <input type="search" id="filter-search" placeholder="搜索备注、分类或 #标签…" aria-label="搜索账单" />
           <select id="filter-type" aria-label="按收支筛选">
-            <option value="all">全部收支</option>
+            <option value="all">全部类型</option>
             <option value="expense">仅支出</option>
             <option value="income">仅收入</option>
+            <option value="transfer">仅转账 / 还款</option>
           </select>
           <select id="filter-category" aria-label="按分类筛选">
             <option value="all">全部分类</option>
@@ -150,6 +174,29 @@
 
     <!-- TAB 2: Analytics & Subscriptions -->
     <main id="view-analytics" class="view-stack" role="tabpanel" aria-labelledby="tab-analytics" hidden>
+      <section class="insights-grid" id="insights-strip" aria-label="本月消费洞察">
+        <article class="insight-card">
+          <span class="small muted">环比上月支出</span>
+          <strong class="mono" id="ins-mom">--</strong>
+          <small class="muted" id="ins-mom-sub">上月支出 ¥0</small>
+        </article>
+        <article class="insight-card">
+          <span class="small muted">零消费日</span>
+          <strong class="mono" id="ins-nospend">0 天</strong>
+          <small class="muted">无支出自律天数</small>
+        </article>
+        <article class="insight-card">
+          <span class="small muted">预计月底支出</span>
+          <strong class="mono money-val" id="ins-projected">¥0</strong>
+          <small class="muted" id="ins-projected-sub">按当前日均节奏</small>
+        </article>
+        <article class="insight-card">
+          <span class="small muted">本月最大单笔</span>
+          <strong class="mono money-val" id="ins-largest">¥0</strong>
+          <small class="muted" id="ins-largest-sub">暂无支出</small>
+        </article>
+      </section>
+
       <section class="grid-analytics-top">
         <div class="panel">
           <div class="panel-head">
@@ -181,6 +228,52 @@
           <div class="trend-readout" id="trend-readout">
             <span>悬停柱状或圆点查看月度详情</span>
           </div>
+        </div>
+      </section>
+
+      <section class="grid-2">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <p class="eyebrow">Daily Spending Calendar</p>
+              <h2 class="panel-title">每日消费热力日历</h2>
+            </div>
+            <span class="pill ok" id="heatmap-nospend-pill">零消费 0 天</span>
+          </div>
+          <div class="cal-weekdays" aria-hidden="true">
+            <span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span>
+          </div>
+          <div class="cal-grid" id="daily-heatmap-grid"></div>
+          <div class="cal-footer">
+            <span class="small muted" id="heatmap-detail-text">点击任意日期可筛选当日账单</span>
+            <div class="cal-legend" aria-hidden="true">
+              <span class="small muted">少</span>
+              <i class="cal-swatch" data-level="0"></i>
+              <i class="cal-swatch" data-level="1"></i>
+              <i class="cal-swatch" data-level="2"></i>
+              <i class="cal-swatch" data-level="3"></i>
+              <i class="cal-swatch" data-level="4"></i>
+              <span class="small muted">多</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <p class="eyebrow">Savings Goals</p>
+              <h2 class="panel-title">攒钱目标罐</h2>
+            </div>
+            <span class="pill" id="goals-total-pill">0 个目标</span>
+          </div>
+          <ul class="item-list" id="goal-list"></ul>
+          <form class="mini-form" id="goal-add-form">
+            <input type="text" id="goal-name" placeholder="目标名称（如 应急备用金）" required />
+            <input type="number" id="goal-target" placeholder="目标金额 (¥)" min="1" step="100" required />
+            <input type="number" id="goal-current" placeholder="已存金额 (¥)" min="0" step="100" value="0" />
+            <input type="date" id="goal-deadline" />
+            <button type="submit" class="btn-primary span-2">新增攒钱目标</button>
+          </form>
         </div>
       </section>
 
@@ -380,6 +473,7 @@
       <div><dt><kbd>1</kbd> / <kbd>2</kbd> / <kbd>3</kbd></dt><dd>切换 总览 / 图表 / 导入 视图</dd></div>
       <div><dt><kbd>N</kbd></dt><dd>聚焦闪电记一笔输入框</dd></div>
       <div><dt><kbd>[</kbd> / <kbd>]</kbd></dt><dd>切换上个月 / 下个月</dd></div>
+      <div><dt><kbd>P</kbd></dt><dd>开启或关闭隐私护盾（模糊隐藏金额）</dd></div>
       <div><dt><kbd>?</kbd></dt><dd>打开或关闭快捷键说明</dd></div>
     </dl>
   </dialog>
@@ -397,6 +491,7 @@
         <select id="tx-edit-type">
           <option value="expense">支出</option>
           <option value="income">收入</option>
+          <option value="transfer">账户转账 / 信用卡还款</option>
         </select>
       </label>
       <label>
@@ -407,13 +502,17 @@
         日期
         <input type="date" id="tx-edit-date" required />
       </label>
-      <label>
+      <label id="tx-category-wrap">
         分类
         <select id="tx-edit-category"></select>
       </label>
       <label>
-        账户
+        <span id="tx-account-label">账户</span>
         <select id="tx-edit-account"></select>
+      </label>
+      <label id="tx-to-account-wrap" hidden>
+        转入 / 还款账户
+        <select id="tx-edit-to-account"></select>
       </label>
       <label>
         标签（空格分隔）

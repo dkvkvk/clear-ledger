@@ -198,3 +198,74 @@ test("Service worker shellFiles covers all web assets and manifest is valid", ()
     );
   }
 });
+
+test("v2.0: transfers & credit-card repayments sync both accounts without polluting monthly totals", async () => {
+  const { store } = await loadModules();
+  const state = store.createDefaultState(new Date("2026-12-06T10:00:00"));
+  const beforeSummary = store.computeMonthlySummary(state, "2026-12");
+  const bankBefore = state.accounts.find((a) => a.id === "acc-bank").balance;
+  const creditBefore = state.accounts.find((a) => a.id === "acc-credit").balance;
+
+  const parsed = store.parseQuickEntry("还款 3000 招商储蓄卡->招行信用卡", {
+    accounts: state.accounts,
+    rules: state.rules,
+    today: "2026-12-06",
+  });
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.tx.type, "transfer");
+  assert.equal(parsed.tx.accountId, "acc-bank");
+  assert.equal(parsed.tx.toAccountId, "acc-credit");
+  assert.equal(parsed.tx.amount, 3000);
+
+  state.transactions.push(parsed.tx);
+  store.applyAccountDelta(state.accounts, parsed.tx, 1);
+
+  assert.equal(state.accounts.find((a) => a.id === "acc-bank").balance, bankBefore - 3000);
+  assert.equal(state.accounts.find((a) => a.id === "acc-credit").balance, creditBefore + 3000);
+
+  const afterSummary = store.computeMonthlySummary(state, "2026-12");
+  assert.equal(afterSummary.income, beforeSummary.income);
+  assert.equal(afterSummary.expense, beforeSummary.expense);
+  assert.equal(afterSummary.transferCount, 1);
+});
+
+test("v2.0: category sub-budgets, daily heatmap no-spend days, and smart monthly insights", async () => {
+  const { store } = await loadModules();
+  const state = store.createDefaultState(new Date("2026-12-06T10:00:00"));
+
+  const catBudgets = store.computeCategoryBudgets(state, "2026-12");
+  assert.equal(catBudgets.length, 3);
+  assert.ok(catBudgets.some((c) => c.category === "餐饮" && c.limit === 1500));
+
+  const heatmap = store.computeDailyHeatmap(state, "2026-12", "2026-12-06");
+  assert.equal(heatmap.daysInMonth, 31);
+  assert.equal(heatmap.days.length, 31);
+  assert.ok(heatmap.noSpendDays >= 0 && heatmap.noSpendDays <= 6);
+
+  const insights = store.computeMonthlyInsights(state, "2026-12", "2026-12-06");
+  assert.ok(typeof insights.momDeltaPct === "number");
+  assert.ok(insights.projectedExpense >= 3920);
+  assert.equal(insights.largestExpense.amount, 2600);
+});
+
+test("v2.0: subscription one-click post advances nextDate and savings goals track contributions", async () => {
+  const { store } = await loadModules();
+  const state = store.createDefaultState(new Date("2026-12-06T10:00:00"));
+  const sub = state.subscriptions[0];
+  const oldNext = sub.nextDate;
+  const txBefore = state.transactions.length;
+
+  const postRes = store.postSubscription(state, sub.id, "2026-12-06");
+  assert.equal(postRes.ok, true);
+  assert.equal(state.transactions.length, txBefore + 1);
+  assert.notEqual(sub.nextDate, oldNext);
+  assert.equal(store.advanceSubscriptionDate("2026-01-31", "monthly"), "2026-02-28");
+
+  const goalsBefore = store.computeGoalsSummary(state.goals, "2026-12-06");
+  assert.equal(goalsBefore.length, 2);
+  assert.equal(goalsBefore[0].pct, 64);
+
+  const dep = store.contributeToGoal(state, "goal-1", 3000);
+  assert.equal(dep.ok, true);
+  assert.equal(dep.goal.current, 35000);
+});
