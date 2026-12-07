@@ -30,6 +30,47 @@ export const ACCOUNT_TYPES = [
   { id: "cash", label: "现金 / 零钱" },
 ];
 
+const SAFE_CSS_VARS = new Set([
+  "var(--accent)",
+  "var(--ok)",
+  "var(--accent-warm)",
+  "var(--danger)",
+  "var(--muted)",
+  "var(--surface-alt)",
+]);
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{3,8}$/;
+const VALID_TX_TYPES = new Set(["expense", "income", "transfer"]);
+const VALID_ACCOUNT_TYPES = new Set(ACCOUNT_TYPES.map((t) => t.id));
+const VALID_BUDGET_STATUSES = new Set(["ok", "warn", "over"]);
+const VALID_CYCLES = new Set(["monthly", "yearly"]);
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+export const MAX_BACKUP_BYTES = 5 * 1024 * 1024;
+export const MIN_PBKDF2_ITERATIONS = 100000;
+export const MAX_PBKDF2_ITERATIONS = 600000;
+
+export function sanitizeColor(color, fallback = "#889199") {
+  const s = String(color ?? "").trim();
+  if (HEX_COLOR_RE.test(s) || SAFE_CSS_VARS.has(s)) return s;
+  return fallback;
+}
+
+export function sanitizeTxType(type) {
+  return VALID_TX_TYPES.has(type) ? type : "expense";
+}
+
+export function sanitizeAccountType(type) {
+  return VALID_ACCOUNT_TYPES.has(type) ? type : "bank";
+}
+
+export function sanitizeBudgetStatus(status) {
+  return VALID_BUDGET_STATUSES.has(status) ? status : "ok";
+}
+
+export function sanitizeCycle(cycle) {
+  return VALID_CYCLES.has(cycle) ? cycle : "monthly";
+}
+
 export const DEFAULT_RULES = [
   { id: "r-food-1", keyword: "咖啡,星巴克,瑞幸,Manner,奶茶,霸王茶姬", category: "餐饮", type: "expense" },
   { id: "r-shop-1", keyword: "京东,淘宝,天猫,拼多多,超市,山姆,盒马,优衣库,宜家,日用品", category: "购物", type: "expense" },
@@ -756,6 +797,7 @@ export function createDefaultState(now = new Date()) {
 
   return {
     version: 2,
+    _rev: 0,
     hasSampleData: true,
     monthlyBudget: 6000,
     categoryBudgets: { 餐饮: 1500, 购物: 1000, 娱乐: 500 },
@@ -778,24 +820,227 @@ export function normalizeState(raw) {
       ? Object.fromEntries(
           Object.entries(raw.categoryBudgets)
             .filter(([, v]) => Number.isFinite(Number(v)) && Number(v) > 0)
-            .map(([k, v]) => [k, Math.round(Number(v) * 100) / 100])
+            .map(([k, v]) => [String(k), Math.round(Number(v) * 100) / 100])
         )
       : {};
+
+  const accounts =
+    Array.isArray(raw.accounts) && raw.accounts.length > 0
+      ? raw.accounts
+          .filter((a) => a && typeof a === "object" && String(a.id || "").trim() && String(a.name || "").trim())
+          .map((a) => ({
+            id: String(a.id).trim(),
+            name: String(a.name).trim(),
+            type: sanitizeAccountType(a.type),
+            balance: Number.isFinite(Number(a.balance)) ? Math.round(Number(a.balance) * 100) / 100 : 0,
+          }))
+      : base.accounts;
+  const finalAccounts = accounts.length > 0 ? accounts : base.accounts;
+  const validAccIds = new Set(finalAccounts.map((a) => a.id));
+  const fallbackAccId = finalAccounts[0].id;
+  const secondAccId = finalAccounts[1]?.id || fallbackAccId;
+
+  const transactions = Array.isArray(raw.transactions)
+    ? raw.transactions
+        .filter((t) => t && typeof t === "object")
+        .map((t) => {
+          const type = sanitizeTxType(t.type);
+          const accountId = validAccIds.has(t.accountId) ? t.accountId : fallbackAccId;
+          const next = {
+            ...t,
+            id: String(t.id || uid("tx")),
+            date: typeof t.date === "string" && ISO_DATE_RE.test(t.date) ? t.date : formatDateISO(),
+            type,
+            amount: Number.isFinite(Number(t.amount)) ? Math.max(0, Math.round(Number(t.amount) * 100) / 100) : 0,
+            category: String(t.category || (type === "transfer" ? "账户转账" : type === "income" ? "其他收入" : "其他")),
+            accountId,
+            note: String(t.note ?? ""),
+            tags: Array.isArray(t.tags) ? t.tags.map((x) => String(x)).filter(Boolean) : [],
+          };
+          if (type === "transfer") {
+            next.toAccountId = validAccIds.has(t.toAccountId)
+              ? t.toAccountId
+              : accountId === fallbackAccId
+              ? secondAccId
+              : fallbackAccId;
+          } else {
+            delete next.toAccountId;
+          }
+          next.fingerprint = next.fingerprint || computeTxFingerprint(next);
+          return next;
+        })
+    : [];
+
+  const subscriptions = Array.isArray(raw.subscriptions)
+    ? raw.subscriptions
+        .filter((s) => s && typeof s === "object")
+        .map((s) => ({
+          ...s,
+          id: String(s.id || uid("sub")),
+          name: String(s.name || "未命名订阅"),
+          amount: Number.isFinite(Number(s.amount)) ? Math.max(0, Math.round(Number(s.amount) * 100) / 100) : 0,
+          cycle: sanitizeCycle(s.cycle),
+          nextDate: typeof s.nextDate === "string" && ISO_DATE_RE.test(s.nextDate) ? s.nextDate : formatDateISO(),
+          category: String(s.category || "订阅"),
+          accountId: validAccIds.has(s.accountId) ? s.accountId : fallbackAccId,
+          active: s.active !== false,
+        }))
+    : [];
+
+  const goals = Array.isArray(raw.goals)
+    ? raw.goals
+        .filter((g) => g && typeof g === "object")
+        .map((g) => ({
+          ...g,
+          id: String(g.id || uid("goal")),
+          name: String(g.name || "未命名目标"),
+          target: Number.isFinite(Number(g.target)) ? Math.max(1, Math.round(Number(g.target) * 100) / 100) : 1,
+          current: Number.isFinite(Number(g.current)) ? Math.max(0, Math.round(Number(g.current) * 100) / 100) : 0,
+          deadline: typeof g.deadline === "string" && ISO_DATE_RE.test(g.deadline) ? g.deadline : "",
+          color: sanitizeColor(g.color, "#2f6f52"),
+        }))
+    : [];
+
+  const rules =
+    Array.isArray(raw.rules) && raw.rules.length > 0
+      ? raw.rules
+          .filter((r) => r && typeof r === "object" && String(r.keyword || "").trim() && String(r.category || "").trim())
+          .map((r) => ({
+            id: String(r.id || uid("rule")),
+            keyword: String(r.keyword).trim(),
+            category: String(r.category).trim(),
+            type: r.type === "income" ? "income" : "expense",
+          }))
+      : base.rules;
+
   return {
     version: 2,
+    _rev: Number.isInteger(raw._rev) && raw._rev >= 0 ? raw._rev : 0,
     hasSampleData: Boolean(raw.hasSampleData),
     monthlyBudget: Number.isFinite(Number(raw.monthlyBudget)) ? Math.max(0, Number(raw.monthlyBudget)) : base.monthlyBudget,
     categoryBudgets: catBudgets,
     privacyMode: Boolean(raw.privacyMode),
     theme: ["system", "light", "dark"].includes(raw.theme) ? raw.theme : "system",
     palette: ["paper", "moss"].includes(raw.palette) ? raw.palette : "paper",
-    accounts: Array.isArray(raw.accounts) && raw.accounts.length > 0 ? raw.accounts : base.accounts,
-    transactions: Array.isArray(raw.transactions)
-      ? raw.transactions.map((t) => ({ ...t, fingerprint: t.fingerprint || computeTxFingerprint(t) }))
-      : [],
-    subscriptions: Array.isArray(raw.subscriptions) ? raw.subscriptions : [],
-    goals: Array.isArray(raw.goals) ? raw.goals : [],
-    rules: Array.isArray(raw.rules) && raw.rules.length > 0 ? raw.rules : base.rules,
+    accounts: finalAccounts,
+    transactions,
+    subscriptions,
+    goals,
+    rules: rules.length > 0 ? rules : base.rules,
+  };
+}
+
+export function validateBackupPayload(raw, { maxBytes = MAX_BACKUP_BYTES, byteLength = null } = {}) {
+  if (byteLength !== null && byteLength > maxBytes) {
+    return { ok: false, error: `备份文件超过大小限制（上限 ${Math.round(maxBytes / (1024 * 1024))}MB）` };
+  }
+
+  let data = raw;
+  if (typeof raw === "string") {
+    const encodedLen = new TextEncoder().encode(raw).length;
+    if (encodedLen > maxBytes) {
+      return { ok: false, error: `备份文件超过大小限制（上限 ${Math.round(maxBytes / (1024 * 1024))}MB）` };
+    }
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      return { ok: false, error: "JSON 文件格式无效，无法解析" };
+    }
+  } else if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const encodedLen = new TextEncoder().encode(JSON.stringify(raw)).length;
+    if (encodedLen > maxBytes) {
+      return { ok: false, error: `备份文件超过大小限制（上限 ${Math.round(maxBytes / (1024 * 1024))}MB）` };
+    }
+  } else {
+    return { ok: false, error: "备份数据结构无效" };
+  }
+
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    return { ok: false, error: "备份文件内容必须是有效的 JSON 对象" };
+  }
+
+  if (data.encrypted === true) {
+    return { ok: false, error: "这是加密备份文件，请使用下方「解密导入」" };
+  }
+
+  if (data.version !== undefined) {
+    const v = Number(data.version);
+    if (!Number.isInteger(v) || v < 1 || v > 2) {
+      return { ok: false, error: `不支持的备份版本：${String(data.version)}` };
+    }
+  }
+
+  const hasLedgerArrays =
+    Array.isArray(data.accounts) ||
+    Array.isArray(data.transactions) ||
+    Array.isArray(data.subscriptions) ||
+    Array.isArray(data.goals);
+  if (!hasLedgerArrays) {
+    return { ok: false, error: "备份文件缺少有效的账本字段（accounts / transactions）" };
+  }
+
+  for (const field of ["accounts", "transactions", "subscriptions", "goals", "rules"]) {
+    if (data[field] !== undefined && !Array.isArray(data[field])) {
+      return { ok: false, error: `备份字段 ${field} 格式无效（应为数组）` };
+    }
+  }
+
+  if (Array.isArray(data.accounts)) {
+    if (data.accounts.length === 0) {
+      return { ok: false, error: "备份文件中至少需要包含一个有效账户" };
+    }
+    for (const acc of data.accounts) {
+      if (
+        !acc ||
+        typeof acc !== "object" ||
+        typeof acc.id !== "string" ||
+        !acc.id.trim() ||
+        typeof acc.name !== "string" ||
+        !acc.name.trim() ||
+        !Number.isFinite(Number(acc.balance))
+      ) {
+        return { ok: false, error: "备份文件包含损坏的账户记录" };
+      }
+    }
+  }
+
+  let droppedRecords = 0;
+  let cleanedTransactions = [];
+  if (Array.isArray(data.transactions)) {
+    for (const tx of data.transactions) {
+      if (
+        !tx ||
+        typeof tx !== "object" ||
+        typeof tx.date !== "string" ||
+        !ISO_DATE_RE.test(tx.date) ||
+        !Number.isFinite(Number(tx.amount)) ||
+        Number(tx.amount) < 0
+      ) {
+        droppedRecords += 1;
+        continue;
+      }
+      cleanedTransactions.push(tx);
+    }
+    if (data.transactions.length > 0 && cleanedTransactions.length === 0) {
+      return { ok: false, error: "备份文件中的所有账单记录均已损坏" };
+    }
+  }
+
+  const state = normalizeState({
+    ...data,
+    transactions: cleanedTransactions,
+  });
+
+  return {
+    ok: true,
+    state,
+    summary: {
+      accounts: state.accounts.length,
+      transactions: state.transactions.length,
+      subscriptions: state.subscriptions.length,
+      goals: state.goals.length,
+      droppedRecords,
+    },
   };
 }
 
@@ -819,18 +1064,59 @@ export function loadState() {
   }
 }
 
-export function saveState(state) {
+export function saveState(state, { force = false } = {}) {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-  } catch {
-    // Ignore quota errors
+    let storedRev = 0;
+    const existingRaw = localStorage.getItem(STORAGE_KEY);
+    if (existingRaw) {
+      try {
+        const existing = JSON.parse(existingRaw);
+        if (Number.isInteger(existing?._rev) && existing._rev >= 0) {
+          storedRev = existing._rev;
+        }
+      } catch {
+        storedRev = 0;
+      }
+    }
+
+    const currentRev = Number.isInteger(state?._rev) && state._rev >= 0 ? state._rev : 0;
+    if (!force && storedRev > currentRev) {
+      return {
+        ok: false,
+        conflict: true,
+        rev: storedRev,
+        error: "检测到其他标签页已更新账本，请先重新加载以避免覆盖",
+      };
+    }
+
+    const nextRev = Math.max(currentRev, storedRev) + 1;
+    const payload = { ...state, _rev: nextRev };
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    state._rev = nextRev;
+    return { ok: true, rev: nextRev };
+  } catch (err) {
+    const isQuota =
+      err?.name === "QuotaExceededError" ||
+      err?.code === 22 ||
+      err?.code === 1014 ||
+      /quota/i.test(String(err?.message || ""));
+    return {
+      ok: false,
+      conflict: false,
+      error: isQuota
+        ? "本地存储空间已满，无法保存更改，请先导出备份并清理旧数据"
+        : err?.message || "本地保存失败",
+    };
   }
 }
 
 export function exportLedgerCsv(transactions = [], accounts = []) {
   const accMap = new Map(accounts.map((a) => [a.id, a.name]));
-  const escapeCsv = (val) => {
-    const s = String(val ?? "");
+  const escapeCsv = (val, { numeric = false } = {}) => {
+    let s = String(val ?? "");
+    if (!numeric && /^[=+\-@\t\r]/.test(s)) {
+      s = "'" + s;
+    }
     return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   };
   const header = ["日期", "类型", "金额", "分类", "账户", "备注", "标签"];
@@ -842,15 +1128,17 @@ export function exportLedgerCsv(transactions = [], accounts = []) {
       tx.type === "transfer" && tx.toAccountId
         ? `${accMap.get(tx.accountId) || tx.accountId || ""} → ${accMap.get(tx.toAccountId) || tx.toAccountId}`
         : accMap.get(tx.accountId) || tx.accountId || "";
-    lines.push([
-      tx.date,
-      typeLabel,
-      Number(tx.amount).toFixed(2),
-      tx.category,
-      accLabel,
-      tx.note || "",
-      (tx.tags || []).join(" "),
-    ].map(escapeCsv).join(","));
+    lines.push(
+      [
+        escapeCsv(tx.date),
+        escapeCsv(typeLabel),
+        escapeCsv(Number(tx.amount).toFixed(2), { numeric: true }),
+        escapeCsv(tx.category),
+        escapeCsv(accLabel),
+        escapeCsv(tx.note || ""),
+        escapeCsv((tx.tags || []).join(" ")),
+      ].join(",")
+    );
   }
   return "\uFEFF" + lines.join("\n");
 }
@@ -964,8 +1252,8 @@ async function deriveAesKey(passphrase, saltBytes, iterations = 200000) {
 }
 
 export async function encryptBackup(state, passphrase) {
-  if (!passphrase || passphrase.length < 4) {
-    throw new Error("请设置至少 4 位加密口令");
+  if (typeof passphrase !== "string" || passphrase.length < 8) {
+    throw new Error("请设置至少 8 位加密口令");
   }
   const iterations = 200000;
   const salt = globalThis.crypto.getRandomValues(new Uint8Array(16));
@@ -994,16 +1282,43 @@ export async function decryptBackup(payload, passphrase) {
   if (!passphrase) {
     throw new Error("请输入解密口令");
   }
-  const salt = base64ToBytes(payload.salt);
-  const iv = base64ToBytes(payload.iv);
-  const ciphertext = base64ToBytes(payload.ciphertext);
-  const iterations = Number(payload.iterations) || 200000;
-  const key = await deriveAesKey(passphrase, salt, iterations);
+
+  const rawIterations = payload.iterations === undefined ? 200000 : Number(payload.iterations);
+  if (
+    !Number.isInteger(rawIterations) ||
+    rawIterations < MIN_PBKDF2_ITERATIONS ||
+    rawIterations > MAX_PBKDF2_ITERATIONS
+  ) {
+    throw new Error(`无效的加密迭代次数（需在 ${MIN_PBKDF2_ITERATIONS} 至 ${MAX_PBKDF2_ITERATIONS} 之间）`);
+  }
+
+  let salt;
+  let iv;
+  let ciphertext;
+  try {
+    salt = base64ToBytes(payload.salt);
+    iv = base64ToBytes(payload.iv);
+    ciphertext = base64ToBytes(payload.ciphertext);
+  } catch {
+    throw new Error("无效的加密备份编码格式");
+  }
+
+  if (salt.length !== 16 || iv.length !== 12) {
+    throw new Error("无效的加密备份参数（salt 须为 16 字节，iv 须为 12 字节）");
+  }
+
+  const key = await deriveAesKey(passphrase, salt, rawIterations);
+  let json;
   try {
     const plainBuf = await globalThis.crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ciphertext);
-    const json = new TextDecoder().decode(plainBuf);
-    return normalizeState(JSON.parse(json));
+    json = new TextDecoder().decode(plainBuf);
   } catch {
     throw new Error("解密失败：口令不正确或备份文件已损坏");
   }
+
+  const validated = validateBackupPayload(json);
+  if (!validated.ok) {
+    throw new Error(`解密成功但备份内容无效：${validated.error}`);
+  }
+  return validated.state;
 }

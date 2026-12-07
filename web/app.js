@@ -4,6 +4,8 @@ import {
   ACCOUNT_TYPES,
   EXPENSE_CATEGORIES,
   INCOME_CATEGORIES,
+  MAX_BACKUP_BYTES,
+  STORAGE_KEY,
   applyAccountDelta,
   applyCategorizationRules,
   clearSampleData,
@@ -26,12 +28,15 @@ import {
   formatMonthISO,
   getCategoryColor,
   loadState,
-  normalizeState,
   parseQuickEntry,
   postSubscription,
+  sanitizeBudgetStatus,
+  sanitizeColor,
+  sanitizeTxType,
   saveState,
   shiftMonth,
   uid,
+  validateBackupPayload,
 } from "./store.js";
 import { SAMPLE_WECHAT_CSV, parseStatementCsv } from "./csv-import.js";
 import { buildDonutSvg, buildTrendSvg } from "./charts.js";
@@ -45,13 +50,15 @@ let activeMonth = formatMonthISO();
 let pendingCsvResult = null;
 let toastTimer = null;
 let paletteIndex = 0;
+let pendingSwWorker = null;
 
 function esc(str) {
   return String(str ?? "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function showToast(msg) {
@@ -61,12 +68,26 @@ function showToast(msg) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     el.hidden = true;
-  }, 2600);
+  }, 3000);
 }
 
-function persistAndRender() {
-  saveState(state);
+function showSyncBanner(msg) {
+  const banner = $("#sync-banner");
+  const textEl = $("#sync-banner-text");
+  if (textEl && msg) textEl.textContent = msg;
+  if (banner) banner.hidden = false;
+}
+
+function persistAndRender({ force = false } = {}) {
+  const res = saveState(state, { force });
+  if (!res.ok) {
+    if (res.conflict) {
+      showSyncBanner(res.error);
+    }
+    showToast(res.error || "保存失败");
+  }
   renderAll();
+  return res;
 }
 
 function applyTheme() {
@@ -207,21 +228,27 @@ function renderOverview() {
   if (catBudgets.length === 0) {
     catBudgetList.innerHTML = `<li class="small muted">尚未设置分类限额，可在下方按分类单独控预算。</li>`;
   } else {
-    catBudgetList.innerHTML = catBudgets.map((cb) => `
+    catBudgetList.innerHTML = catBudgets.map((cb) => {
+      const safeColor = sanitizeColor(cb.color);
+      const safePct = Number(cb.pct) || 0;
+      const clampedPct = Math.min(100, Math.max(0, safePct));
+      const safeStatus = sanitizeBudgetStatus(cb.status);
+      return `
       <li class="cat-budget-item">
         <div class="cat-budget-top">
-          <span><i class="cat-dot" style="background: ${esc(cb.color)}; display: inline-block; margin-right: 6px;"></i><strong>${esc(cb.category)}</strong></span>
+          <span><i class="cat-dot" style="background: ${esc(safeColor)}; display: inline-block; margin-right: 6px;"></i><strong>${esc(cb.category)}</strong></span>
           <span class="row" style="gap: 6px;">
             <span class="mono money-val">${esc(formatCurrency(cb.spent))} / ${esc(formatCurrency(cb.limit))}</span>
-            <span class="muted">(${cb.pct}%)</span>
+            <span class="muted">(${safePct}%)</span>
             <button type="button" class="btn-danger-quiet" style="padding: 1px 5px; font-size: 0.74rem;" data-action="del-cat-budget" data-cat="${esc(cb.category)}">×</button>
           </span>
         </div>
         <div class="cat-budget-bar">
-          <div class="cat-budget-bar-fill" style="width: ${Math.min(100, cb.pct)}%" data-status="${cb.status}"></div>
+          <div class="cat-budget-bar-fill" style="width: ${clampedPct}%" data-status="${safeStatus}"></div>
         </div>
       </li>
-    `).join("");
+    `;
+    }).join("");
   }
 
   // Sample banner
@@ -256,15 +283,16 @@ function renderOverview() {
   }
 
   listEl.innerHTML = filtered.map((tx) => {
-    const isTransfer = tx.type === "transfer";
-    const color = isTransfer ? "var(--accent)" : getCategoryColor(tx.category, tx.type);
+    const safeType = sanitizeTxType(tx.type);
+    const isTransfer = safeType === "transfer";
+    const color = sanitizeColor(isTransfer ? "var(--accent)" : getCategoryColor(tx.category, safeType));
     const accName = isTransfer
       ? `${accMap.get(tx.accountId) || "转出"} → ${accMap.get(tx.toAccountId) || "转入"}`
       : accMap.get(tx.accountId) || "未指定账户";
     const tagsHtml = (tx.tags || []).map((t) => `<span class="tag-chip">#${esc(t)}</span>`).join("");
     const signAmt = isTransfer
       ? `⇄ ${formatCurrency(tx.amount)}`
-      : tx.type === "income"
+      : safeType === "income"
       ? `+${formatCurrency(tx.amount)}`
       : `-${formatCurrency(tx.amount)}`;
     return `
@@ -285,7 +313,7 @@ function renderOverview() {
           </div>
         </div>
         <div class="tx-right">
-          <span class="tx-amount ${tx.type}">${esc(signAmt)}</span>
+          <span class="tx-amount ${safeType}">${esc(signAmt)}</span>
           <button type="button" class="btn-quiet" data-action="edit-tx" data-id="${esc(tx.id)}">编辑</button>
           <button type="button" class="btn-danger-quiet" data-action="del-tx" data-id="${esc(tx.id)}">删除</button>
         </div>
@@ -327,18 +355,25 @@ function renderAnalytics() {
   $("#heatmap-nospend-pill").textContent = `零消费 ${heatmap.noSpendDays} 天`;
   const calGrid = $("#daily-heatmap-grid");
   const blanks = Array.from({ length: heatmap.firstWeekday }, () => `<span class="cal-cell empty" aria-hidden="true"></span>`).join("");
-  const dayCells = heatmap.days.map((d) => `
+  const dayCells = heatmap.days.map((d) => {
+    const safeLevel = Math.min(4, Math.max(0, Math.trunc(Number(d.level) || 0)));
+    const safeDay = Math.trunc(Number(d.day) || 0);
+    const safeAmt = Number(d.amount) || 0;
+    const safeCount = Math.trunc(Number(d.count) || 0);
+    const titleText = `${d.date}：${safeAmt > 0 ? `${formatCurrency(safeAmt)} (${safeCount} 笔)` : "零消费日"}`;
+    return `
     <button
       type="button"
       class="cal-cell ${d.isFuture ? "future" : ""}"
-      data-level="${d.level}"
+      data-level="${safeLevel}"
       data-date="${esc(d.date)}"
-      title="${esc(d.date)}：${d.amount > 0 ? `${formatCurrency(d.amount)} (${d.count} 笔)` : "零消费日"}"
+      title="${esc(titleText)}"
     >
-      <span>${d.day}</span>
-      ${d.amount > 0 ? `<span class="cal-cell-amt money-val">${d.amount >= 1000 ? `${(d.amount / 1000).toFixed(1)}k` : Math.round(d.amount)}</span>` : ""}
+      <span>${safeDay}</span>
+      ${safeAmt > 0 ? `<span class="cal-cell-amt money-val">${safeAmt >= 1000 ? `${(safeAmt / 1000).toFixed(1)}k` : Math.round(safeAmt)}</span>` : ""}
     </button>
-  `).join("");
+  `;
+  }).join("");
   calGrid.innerHTML = blanks + dayCells;
 
   // Savings Goals
@@ -348,13 +383,22 @@ function renderAnalytics() {
   if (goals.length === 0) {
     goalList.innerHTML = `<li class="empty-state">暂无攒钱目标，在下方设定你的第一个目标吧。</li>`;
   } else {
-    goalList.innerHTML = goals.map((g) => `
+    goalList.innerHTML = goals.map((g) => {
+      const safeColor = sanitizeColor(g.color, "var(--ok)");
+      const safePct = Math.min(100, Math.max(0, Number(g.pct) || 0));
+      const safeMonths = g.monthsLeft !== null ? Math.max(1, Math.trunc(Number(g.monthsLeft) || 1)) : null;
+      const footHint = g.isComplete
+        ? "恭喜完成目标！"
+        : g.monthlyNeeded
+        ? `建议月存 ${formatCurrency(g.monthlyNeeded)}（剩 ${safeMonths} 个月）`
+        : `还差 ${formatCurrency(g.remaining)}`;
+      return `
       <li class="goal-row">
         <div class="goal-head">
           <div class="row" style="gap: 7px;">
-            <span class="cat-dot" style="background: ${esc(g.color || "var(--ok)")}"></span>
+            <span class="cat-dot" style="background: ${esc(safeColor)}"></span>
             <strong>${esc(g.name)}</strong>
-            ${g.isComplete ? `<span class="pill ok">已达成</span>` : `<span class="badge mono">${g.pct}%</span>`}
+            ${g.isComplete ? `<span class="pill ok">已达成</span>` : `<span class="badge mono">${safePct}%</span>`}
           </div>
           <div class="row" style="gap: 6px;">
             <button type="button" class="btn-secondary" style="padding: 4px 10px; font-size: 0.78rem;" data-action="deposit-goal" data-id="${esc(g.id)}">+ 存入</button>
@@ -362,14 +406,15 @@ function renderAnalytics() {
           </div>
         </div>
         <div class="goal-bar">
-          <div class="goal-bar-fill" style="width: ${g.pct}%; background: ${esc(g.color || "var(--ok)")}"></div>
+          <div class="goal-bar-fill" style="width: ${safePct}%; background: ${esc(safeColor)}"></div>
         </div>
         <div class="goal-foot">
           <span class="mono money-val">已存 ${esc(formatCurrency(g.current))} / 目标 ${esc(formatCurrency(g.target))}</span>
-          <span>${g.isComplete ? "恭喜完成目标！" : g.monthlyNeeded ? `建议月存 ${formatCurrency(g.monthlyNeeded)}（剩 ${g.monthsLeft} 个月）` : `还差 ${formatCurrency(g.remaining)}`}</span>
+          <span>${esc(footHint)}</span>
         </div>
       </li>
-    `).join("");
+    `;
+    }).join("");
   }
 
   $("#donut-month-pill").textContent = activeMonth;
@@ -379,15 +424,19 @@ function renderAnalytics() {
   if (summary.categoryBreakdown.length === 0) {
     legendEl.innerHTML = `<li class="muted small">本月暂无支出分类数据</li>`;
   } else {
-    legendEl.innerHTML = summary.categoryBreakdown.slice(0, 7).map((item) => `
+    legendEl.innerHTML = summary.categoryBreakdown.slice(0, 7).map((item) => {
+      const safeColor = sanitizeColor(item.color);
+      const safePct = Number(item.pct) || 0;
+      return `
       <li class="legend-item">
         <span class="legend-left">
-          <span class="cat-dot" style="background: ${esc(item.color)}"></span>
+          <span class="cat-dot" style="background: ${esc(safeColor)}"></span>
           <span>${esc(item.category)}</span>
         </span>
-        <span class="legend-val">${esc(formatCurrency(item.amount))} <span class="muted">(${item.pct}%)</span></span>
+        <span class="legend-val">${esc(formatCurrency(item.amount))} <span class="muted">(${safePct}%)</span></span>
       </li>
-    `).join("");
+    `;
+    }).join("");
   }
 
   // 6-month trend
@@ -422,8 +471,9 @@ function renderAnalytics() {
     subList.innerHTML = `<li class="empty-state">暂无固定订阅，可在下方添加。</li>`;
   } else {
     subList.innerHTML = subSummary.items.map((sub) => {
+      const safeDays = Math.trunc(Number(sub.daysUntil) || 0);
       const dueBadge = sub.isUpcoming
-        ? `<span class="pill warn">${sub.daysUntil === 0 ? "今日续费" : `${sub.daysUntil} 天后续费`}</span>`
+        ? `<span class="pill warn">${safeDays === 0 ? "今日续费" : `${safeDays} 天后续费`}</span>`
         : `<span class="badge mono">${esc(sub.nextDate)}</span>`;
       const cycleLabel = sub.cycle === "yearly" ? "年付" : "月付";
       return `
@@ -434,7 +484,7 @@ function renderAnalytics() {
               <span class="badge">${cycleLabel}</span>
               ${dueBadge}
             </div>
-            <div class="small muted">折合 ${formatCurrency(sub.monthlyCost)}/月 · ${formatCurrency(sub.yearlyCost)}/年</div>
+            <div class="small muted">折合 ${esc(formatCurrency(sub.monthlyCost))}/月 · ${esc(formatCurrency(sub.yearlyCost))}/年</div>
           </div>
           <div class="row">
             <strong class="mono money-val">${esc(formatCurrency(sub.amount))}</strong>
@@ -455,18 +505,21 @@ function renderAnalytics() {
 
   const typeMap = new Map(ACCOUNT_TYPES.map((t) => [t.id, t.label]));
   const accList = $("#acc-list");
-  accList.innerHTML = state.accounts.map((acc) => `
+  accList.innerHTML = state.accounts.map((acc) => {
+    const safeBalance = Number.isFinite(Number(acc.balance)) ? Number(acc.balance) : 0;
+    return `
     <li class="acc-row">
       <div>
         <strong>${esc(acc.name)}</strong>
         <div class="small muted">${esc(typeMap.get(acc.type) || acc.type)}</div>
       </div>
       <div class="row">
-        <input type="number" step="0.01" value="${acc.balance}" data-action="acc-balance" data-id="${esc(acc.id)}" aria-label="${esc(acc.name)} 余额" />
+        <input type="number" step="0.01" value="${esc(safeBalance)}" data-action="acc-balance" data-id="${esc(acc.id)}" aria-label="${esc(acc.name)} 余额" />
         <button type="button" class="btn-danger-quiet" data-action="del-acc" data-id="${esc(acc.id)}" ${state.accounts.length <= 1 ? "disabled" : ""}>移除</button>
       </div>
     </li>
-  `).join("");
+  `;
+  }).join("");
 }
 
 function renderImportAndRules() {
@@ -1017,12 +1070,18 @@ function bindEvents() {
   });
   $("#btn-confirm-csv").addEventListener("click", () => {
     if (!pendingCsvResult || pendingCsvResult.candidates.length === 0) return;
-    state.transactions = [...pendingCsvResult.candidates, ...state.transactions];
-    const count = pendingCsvResult.candidates.length;
+    const imported = pendingCsvResult.candidates;
+    for (const tx of imported) {
+      applyAccountDelta(state.accounts, tx, 1);
+    }
+    state.transactions = [...imported, ...state.transactions];
+    const count = imported.length;
     pendingCsvResult = null;
     $("#csv-preview-box").hidden = true;
-    persistAndRender();
-    showToast(`成功导入 ${count} 笔账单`);
+    const res = persistAndRender();
+    if (res.ok) {
+      showToast(`成功导入 ${count} 笔账单并同步账户余额`);
+    }
   });
 
   // Rules
@@ -1079,6 +1138,17 @@ function bindEvents() {
   });
 
   // Plaintext JSON Backup
+  const confirmBackupReplace = (nextState) => {
+    const summaryText = [
+      "确认使用该备份覆盖当前全部账本数据？",
+      `账户：${nextState.accounts.length} 个`,
+      `账单：${nextState.transactions.length} 笔`,
+      `订阅：${nextState.subscriptions.length} 项`,
+      `攒钱目标：${nextState.goals.length} 个`,
+    ].join("\n");
+    return window.confirm(summaryText);
+  };
+
   $("#btn-export-json").addEventListener("click", () => {
     downloadFile(`clear-ledger-backup-${formatDateISO()}.json`, JSON.stringify(state, null, 2), "application/json");
     showToast("已导出明文 JSON 备份");
@@ -1087,44 +1157,110 @@ function bindEvents() {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      const parsed = JSON.parse(await file.text());
-      if (parsed.encrypted) {
-        showToast("这是加密备份文件，请使用下方「解密导入」");
-      } else {
-        state = normalizeState(parsed);
-        persistAndRender();
+      if (file.size > MAX_BACKUP_BYTES) {
+        showToast("备份文件超过 5MB 大小限制");
+        return;
+      }
+      const text = await file.text();
+      const validated = validateBackupPayload(text, { maxBytes: MAX_BACKUP_BYTES, byteLength: file.size });
+      if (!validated.ok) {
+        showToast(validated.error);
+        return;
+      }
+      if (!confirmBackupReplace(validated.state)) {
+        showToast("已取消导入");
+        return;
+      }
+      validated.state._rev = Math.max(state._rev || 0, validated.state._rev || 0);
+      state = validated.state;
+      const res = persistAndRender({ force: true });
+      if (res.ok) {
         showToast("已成功恢复 JSON 备份");
       }
     } catch {
       showToast("JSON 文件格式无效");
+    } finally {
+      e.target.value = "";
     }
-    e.target.value = "";
   });
 
   // Encrypted AES-256-GCM Backup
   $("#btn-export-enc").addEventListener("click", async () => {
-    const pass = $("#vault-passphrase").value;
+    const passInput = $("#vault-passphrase");
+    const pass = passInput.value;
     try {
       const enc = await encryptBackup(state, pass);
       downloadFile(`clear-ledger-${formatDateISO()}.enc.json`, JSON.stringify(enc, null, 2), "application/json");
       showToast("已导出 AES-256-GCM 加密备份");
     } catch (err) {
       showToast(err.message || "加密导出失败");
+    } finally {
+      passInput.value = "";
     }
   });
   $("#enc-import-input").addEventListener("change", async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const pass = $("#vault-passphrase").value;
+    const passInput = $("#vault-passphrase");
+    const pass = passInput.value;
     try {
+      if (file.size > MAX_BACKUP_BYTES) {
+        showToast("加密备份文件超过 5MB 大小限制");
+        return;
+      }
       const payload = JSON.parse(await file.text());
-      state = await decryptBackup(payload, pass);
-      persistAndRender();
-      showToast("已成功解密并恢复备份");
+      const nextState = await decryptBackup(payload, pass);
+      if (!confirmBackupReplace(nextState)) {
+        showToast("已取消解密导入");
+        return;
+      }
+      nextState._rev = Math.max(state._rev || 0, nextState._rev || 0);
+      state = nextState;
+      const res = persistAndRender({ force: true });
+      if (res.ok) {
+        showToast("已成功解密并恢复备份");
+      }
     } catch (err) {
       showToast(err.message || "解密导入失败");
+    } finally {
+      passInput.value = "";
+      e.target.value = "";
     }
-    e.target.value = "";
+  });
+
+  // Multi-tab Sync & PWA Update Banners
+  $("#btn-sync-reload")?.addEventListener("click", () => {
+    state = loadState();
+    $("#sync-banner").hidden = true;
+    renderAll();
+    showToast("已加载最新账本数据");
+  });
+  $("#btn-sync-dismiss")?.addEventListener("click", () => {
+    $("#sync-banner").hidden = true;
+  });
+
+  $("#btn-sw-update")?.addEventListener("click", () => {
+    if (pendingSwWorker) {
+      pendingSwWorker.postMessage({ type: "SKIP_WAITING" });
+    }
+    $("#sw-update-banner").hidden = true;
+  });
+  $("#btn-sw-dismiss")?.addEventListener("click", () => {
+    $("#sw-update-banner").hidden = true;
+  });
+
+  window.addEventListener("storage", (e) => {
+    if (e.key !== STORAGE_KEY) return;
+    try {
+      const next = e.newValue ? JSON.parse(e.newValue) : null;
+      const nextRev = Number.isInteger(next?._rev) ? next._rev : 0;
+      if (nextRev > (state._rev || 0)) {
+        showSyncBanner("检测到其他标签页已更新账本数据，点击「加载最新数据」同步。");
+        showToast("其他标签页已更新账本，请刷新同步");
+      }
+    } catch {
+      showSyncBanner("检测到其他标签页修改了本地账本，建议重新加载。");
+    }
   });
 
   // Palette keyboard navigation
@@ -1192,10 +1328,42 @@ function bindEvents() {
   window.matchMedia?.("(prefers-color-scheme: dark)")?.addEventListener("change", applyTheme);
 }
 
-/* Service Worker Registration */
+/* Service Worker Registration (Safe Shell Update) */
 if ("serviceWorker" in navigator) {
+  const hadController = Boolean(navigator.serviceWorker.controller);
+  let refreshing = false;
+
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (!hadController || refreshing) return;
+    refreshing = true;
+    window.location.reload();
+  });
+
+  const promptSwUpdate = (worker) => {
+    if (!worker) return;
+    pendingSwWorker = worker;
+    const banner = $("#sw-update-banner");
+    if (banner) banner.hidden = false;
+  };
+
   window.addEventListener("load", () => {
-    navigator.serviceWorker.register("./sw.js").catch(() => {});
+    navigator.serviceWorker
+      .register("./sw.js")
+      .then((reg) => {
+        if (reg.waiting && hadController) {
+          promptSwUpdate(reg.waiting);
+        }
+        reg.addEventListener("updatefound", () => {
+          const installing = reg.installing;
+          if (!installing) return;
+          installing.addEventListener("statechange", () => {
+            if (installing.state === "installed" && navigator.serviceWorker.controller) {
+              promptSwUpdate(installing);
+            }
+          });
+        });
+      })
+      .catch(() => {});
   });
 }
 

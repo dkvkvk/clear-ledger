@@ -1,13 +1,14 @@
 /* 素账 · ClearLedger — Pure SVG Donut & 6-Month Trend Charts */
 
-import { formatCurrency } from "./store.js";
+import { formatCurrency, sanitizeColor } from "./store.js";
 
 function esc(str) {
   return String(str ?? "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 /**
@@ -34,7 +35,10 @@ export function buildDonutSvg(breakdown = [], totalExpense = 0) {
   let offset = 0;
   const gap = breakdown.length > 1 ? 2.5 : 0;
   const arcs = breakdown.map((item) => {
-    const rawLen = (item.amount / totalExpense) * circ;
+    const amt = Number(item.amount) || 0;
+    const pct = Number(item.pct) || 0;
+    const safeColor = sanitizeColor(item.color);
+    const rawLen = (amt / totalExpense) * circ;
     const len = Math.max(2, rawLen - gap);
     const dashOffset = -offset;
     offset += rawLen;
@@ -43,16 +47,16 @@ export function buildDonutSvg(breakdown = [], totalExpense = 0) {
         class="donut-seg"
         cx="${cx}" cy="${cy}" r="${r}"
         fill="none"
-        stroke="${esc(item.color)}"
+        stroke="${esc(safeColor)}"
         stroke-width="${strokeWidth}"
         stroke-dasharray="${len.toFixed(2)} ${(circ - len).toFixed(2)}"
         stroke-dashoffset="${dashOffset.toFixed(2)}"
         transform="rotate(-90 ${cx} ${cy})"
         data-category="${esc(item.category)}"
-        data-amount="${item.amount}"
-        data-pct="${item.pct}"
+        data-amount="${amt}"
+        data-pct="${pct}"
       >
-        <title>${esc(item.category)}：${formatCurrency(item.amount)} (${item.pct}%)</title>
+        <title>${esc(item.category)}：${esc(formatCurrency(amt))} (${pct}%)</title>
       </circle>
     `;
   }).join("");
@@ -114,19 +118,21 @@ export function buildTrendSvg(rows = []) {
   }).join("");
 
   const barsAndLabels = rows.map((r, i) => {
+    const inc = Number(r.income) || 0;
+    const exp = Number(r.expense) || 0;
     const cx = pad.left + slotW * i + slotW / 2;
-    const incH = Math.max(2, (r.income / niceMax) * plotH);
-    const expH = Math.max(2, (r.expense / niceMax) * plotH);
+    const incH = Math.max(2, (inc / niceMax) * plotH);
+    const expH = Math.max(2, (exp / niceMax) * plotH);
     const incY = pad.top + plotH - incH;
     const expY = pad.top + plotH - expH;
 
     return `
       <g class="trend-col" data-index="${i}">
         <rect x="${(cx - barW - barGap / 2).toFixed(1)}" y="${incY.toFixed(1)}" width="${barW.toFixed(1)}" height="${incH.toFixed(1)}" rx="4" class="bar-income">
-          <title>${esc(r.month)} 收入：${formatCurrency(r.income)}</title>
+          <title>${esc(r.month)} 收入：${esc(formatCurrency(inc))}</title>
         </rect>
         <rect x="${(cx + barGap / 2).toFixed(1)}" y="${expY.toFixed(1)}" width="${barW.toFixed(1)}" height="${expH.toFixed(1)}" rx="4" class="bar-expense">
-          <title>${esc(r.month)} 支出：${formatCurrency(r.expense)}</title>
+          <title>${esc(r.month)} 支出：${esc(formatCurrency(exp))}</title>
         </rect>
         <text x="${cx.toFixed(1)}" y="${H - 10}" text-anchor="middle" class="svg-axis-text">${esc(r.label)}</text>
       </g>
@@ -135,14 +141,15 @@ export function buildTrendSvg(rows = []) {
 
   const linePts = rows.map((r, i) => {
     const cx = pad.left + slotW * i + slotW / 2;
-    const cy = yNw(r.netWorth);
-    return { cx, cy, r };
+    const nw = Number(r.netWorth) || 0;
+    const cy = yNw(nw);
+    return { cx, cy, r, nw };
   });
 
   const polylinePoints = linePts.map((p) => `${p.cx.toFixed(1)},${p.cy.toFixed(1)}`).join(" ");
   const dots = linePts.map((p, i) => `
     <circle cx="${p.cx.toFixed(1)}" cy="${p.cy.toFixed(1)}" r="4.2" class="nw-dot" data-index="${i}">
-      <title>${esc(p.r.month)} 净资产：${formatCurrency(p.r.netWorth)}</title>
+      <title>${esc(p.r.month)} 净资产：${esc(formatCurrency(p.nw))}</title>
     </circle>
   `).join("");
 

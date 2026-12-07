@@ -867,6 +867,24 @@ kbd {
 }
 .form-grid .span-2 { grid-column: 1 / -1; }
 
+.notice-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  border-radius: 14px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent);
+  font-size: 0.85rem;
+}
+.notice-banner.warn {
+  background: color-mix(in srgb, var(--accent-warm) 14%, var(--surface-solid));
+  border-color: var(--accent-warm);
+}
+
 .toast {
   position: fixed;
   left: 50%;

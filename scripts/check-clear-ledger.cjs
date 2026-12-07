@@ -269,3 +269,209 @@ test("v2.0: subscription one-click post advances nextDate and savings goals trac
   assert.equal(dep.ok, true);
   assert.equal(dep.goal.current, 35000);
 });
+
+test("Security: CSV export neutralizes formula injection while preserving numeric amount", async () => {
+  const { store } = await loadModules();
+  const accounts = [{ id: "acc-1", name: "@evilBank", type: "bank", balance: 100 }];
+  const txs = [
+    { id: "t1", date: "2026-12-06", type: "expense", amount: 12.5, category: "+cmd", accountId: "acc-1", note: "=SUM(A1:A10)", tags: ["-1+1"] },
+    { id: "t2", date: "2026-12-05", type: "income", amount: 99, category: "工资", accountId: "acc-1", note: "\tcmd", tags: ["\rtest"] },
+  ];
+  const csvOut = store.exportLedgerCsv(txs, accounts).replace(/^\uFEFF/, "");
+  const lines = csvOut.split("\n");
+  assert.equal(lines.length, 3);
+  assert.ok(lines[1].includes("'=SUM(A1:A10)"), "Expected = formula to be prefixed with single quote");
+  assert.ok(lines[1].includes("'+cmd"), "Expected + formula to be prefixed with single quote");
+  assert.ok(lines[1].includes("'@evilBank"), "Expected @ formula to be prefixed with single quote");
+  assert.ok(lines[1].includes("'-1+1"), "Expected - formula to be prefixed with single quote");
+  assert.ok(lines[1].includes(",12.50,"), "Expected pure numeric amount to stay unprefixed");
+  assert.ok(lines[2].includes("'\tcmd"), "Expected tab-prefixed cell to be neutralized");
+});
+
+test("Security: validateBackupPayload rejects oversized/corrupted/invalid backups and sanitizes colors & account refs", async () => {
+  const { store, charts } = await loadModules();
+
+  // Oversized rejection
+  const huge = store.validateBackupPayload("{}", { maxBytes: 10, byteLength: 5 * 1024 * 1024 + 1 });
+  assert.equal(huge.ok, false);
+  assert.match(huge.error, /大小限制/);
+
+  // Invalid JSON
+  const badJson = store.validateBackupPayload("{broken json");
+  assert.equal(badJson.ok, false);
+
+  // Invalid schema (unrelated object)
+  const unrelated = store.validateBackupPayload({ hello: "world" });
+  assert.equal(unrelated.ok, false);
+
+  // Unsupported version
+  const badVersion = store.validateBackupPayload({ version: 99, accounts: [], transactions: [] });
+  assert.equal(badVersion.ok, false);
+  assert.match(badVersion.error, /不支持的备份版本/);
+
+  // Corrupted accounts
+  const badAcc = store.validateBackupPayload({
+    version: 2,
+    accounts: [{ id: "", name: "", balance: "NaN" }],
+    transactions: [],
+  });
+  assert.equal(badAcc.ok, false);
+
+  // Malicious color, invalid tx type, dangling account reference, and 1 corrupted tx record
+  const maliciousPayload = {
+    version: 2,
+    accounts: [{ id: "acc-main", name: "主卡", type: "invalid-type", balance: 1000 }],
+    transactions: [
+      { id: "tx-1", date: "2026-12-06", type: 'expense" onclick="alert(1)', amount: 42, category: "餐饮", accountId: "non-existent", note: "测试" },
+      { id: "tx-bad", date: "not-a-date", type: "expense", amount: -10, category: "餐饮", accountId: "acc-main", note: "bad" },
+    ],
+    goals: [
+      { id: "g-1", name: "目标", target: 1000, current: 100, color: 'red; background-image: url(javascript:alert(1))' },
+    ],
+  };
+  const valid = store.validateBackupPayload(maliciousPayload);
+  assert.equal(valid.ok, true);
+  assert.equal(valid.summary.droppedRecords, 1);
+  assert.equal(valid.state.accounts[0].type, "bank");
+  assert.equal(valid.state.transactions.length, 1);
+  assert.equal(valid.state.transactions[0].type, "expense");
+  assert.equal(valid.state.transactions[0].accountId, "acc-main");
+  assert.equal(valid.state.goals[0].color, "#2f6f52");
+
+  // SVG chart color sanitization
+  const svg = charts.buildDonutSvg(
+    [{ category: "<script>", amount: 100, pct: 100, color: 'red" onload="alert(1)' }],
+    100
+  );
+  assert.ok(!svg.includes("onload="));
+  assert.ok(svg.includes('stroke="#889199"'));
+  assert.ok(!svg.includes("<script>"));
+});
+
+test("Security: encryptBackup enforces passphrase >= 8, decryptBackup stays backward-compatible and bounds PBKDF2 iterations", async () => {
+  const { store } = await loadModules();
+  const state = store.createDefaultState(new Date("2026-12-06T10:00:00"));
+
+  // New encryption requires >= 8 chars
+  await assert.rejects(() => store.encryptBackup(state, "1234567"), /至少 8 位/);
+
+  // Legacy 4-char passphrase encrypted payload can still be decrypted
+  const salt = globalThis.crypto.getRandomValues(new Uint8Array(16));
+  const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
+  const keyMaterial = await globalThis.crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode("1234"),
+    "PBKDF2",
+    false,
+    ["deriveKey"]
+  );
+  const key = await globalThis.crypto.subtle.deriveKey(
+    { name: "PBKDF2", salt, iterations: 100000, hash: "SHA-256" },
+    keyMaterial,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"]
+  );
+  const cipherBuf = await globalThis.crypto.subtle.encrypt(
+    { name: "AES-GCM", iv },
+    key,
+    new TextEncoder().encode(JSON.stringify(state))
+  );
+  const legacyPayload = {
+    app: "clear-ledger",
+    version: 1,
+    encrypted: true,
+    kdf: "PBKDF2-SHA256",
+    iterations: 100000,
+    cipher: "AES-256-GCM",
+    salt: Buffer.from(salt).toString("base64"),
+    iv: Buffer.from(iv).toString("base64"),
+    ciphertext: Buffer.from(new Uint8Array(cipherBuf)).toString("base64"),
+  };
+  const restored = await store.decryptBackup(legacyPayload, "1234");
+  assert.equal(restored.accounts.length, state.accounts.length);
+
+  // Iterations bounds checks (<100000 and >600000 rejected)
+  await assert.rejects(
+    () => store.decryptBackup({ ...legacyPayload, iterations: 1000 }, "1234"),
+    /迭代次数/
+  );
+  await assert.rejects(
+    () => store.decryptBackup({ ...legacyPayload, iterations: 1000000 }, "1234"),
+    /迭代次数/
+  );
+
+  // Invalid salt / iv length rejected
+  await assert.rejects(
+    () => store.decryptBackup({ ...legacyPayload, salt: Buffer.from(new Uint8Array(8)).toString("base64") }, "1234"),
+    /salt|iv/
+  );
+  await assert.rejects(
+    () => store.decryptBackup({ ...legacyPayload, iv: Buffer.from(new Uint8Array(4)).toString("base64") }, "1234"),
+    /salt|iv/
+  );
+});
+
+test("Reliability: saveState detects cross-tab _rev conflict and reports QuotaExceededError", async () => {
+  const { store } = await loadModules();
+  const prevStorage = globalThis.localStorage;
+  const mem = new Map();
+  let failQuota = false;
+
+  globalThis.localStorage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => {
+      if (failQuota) {
+        const err = new Error("Storage quota exceeded");
+        err.name = "QuotaExceededError";
+        throw err;
+      }
+      mem.set(k, String(v));
+    },
+    removeItem: (k) => mem.delete(k),
+  };
+
+  try {
+    const tabA = store.createDefaultState(new Date("2026-12-06T10:00:00"));
+    const r1 = store.saveState(tabA);
+    assert.equal(r1.ok, true);
+    assert.equal(r1.rev, 1);
+    assert.equal(tabA._rev, 1);
+
+    // Tab B loads rev 1 and saves rev 2
+    const tabB = store.loadState();
+    assert.equal(tabB._rev, 1);
+    tabB.monthlyBudget = 7777;
+    const r2 = store.saveState(tabB);
+    assert.equal(r2.ok, true);
+    assert.equal(r2.rev, 2);
+
+    // Tab A still has rev 1 -> saveState detects conflict
+    tabA.monthlyBudget = 5555;
+    const conflictRes = store.saveState(tabA);
+    assert.equal(conflictRes.ok, false);
+    assert.equal(conflictRes.conflict, true);
+
+    // Force save resolves when explicitly requested
+    const forced = store.saveState(tabA, { force: true });
+    assert.equal(forced.ok, true);
+    assert.equal(forced.rev, 3);
+
+    // QuotaExceededError is returned cleanly instead of failing silently
+    failQuota = true;
+    const quotaRes = store.saveState(tabA);
+    assert.equal(quotaRes.ok, false);
+    assert.equal(quotaRes.conflict, false);
+    assert.match(quotaRes.error, /存储空间已满/);
+  } finally {
+    globalThis.localStorage = prevStorage;
+  }
+});
+
+test("PWA: sw.js waits for explicit SKIP_WAITING message instead of auto-skipping on install", () => {
+  const swText = fs.readFileSync(path.join(webDir, "sw.js"), "utf8");
+  const installMatch = swText.match(/addEventListener\("install"[\s\S]*?\n\}\);/);
+  assert.ok(installMatch, "Expected install handler in sw.js");
+  assert.ok(!installMatch[0].includes("skipWaiting"), "install handler must not auto-call skipWaiting()");
+  assert.ok(swText.includes("SKIP_WAITING"), "sw.js must listen for SKIP_WAITING message");
+});
